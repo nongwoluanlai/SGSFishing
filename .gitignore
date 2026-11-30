@@ -1,0 +1,28 @@
+# Python / Windows
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.log
+*.log.*
+multi_fishing_config.yaml
+gate.json
+
+# Android / AutoJS6
+android-autojs6/build/
+*.apk
+*.keystore
+*.jks
+trace_*.jpg
+kill_qte_*.jpg
+diag_*.jpg
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

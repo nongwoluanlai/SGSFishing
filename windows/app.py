@@ -1,0 +1,137 @@
+# -*- coding: utf-8 -*-
+"""程序入口。
+
+    python app.py              桌面窗口（pywebview + WebView2）
+    python app.py --browser    没有可用窗口环境时，用默认浏览器打开同一个界面
+    python app.py --serve      只启动本地服务并打印地址（做界面调试用）
+    python app.py --selfcheck  不开窗口，检查依赖和资源是否齐全
+    python app.py --uitest     打开窗口做一次界面自检后退出（验证打包产物）
+
+界面是 web/ 下的静态页面，通过本地 HTTP 接口（ui.py）和 Python 通信。
+"""
+import os
+import sys
+import tempfile
+import threading
+import webbrowser
+
+APP_NAME = '三国杀钓鱼助手-乱来版'
+
+
+def _log_path():
+    base = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
+    folder = os.path.join(base, 'SGSFishing')
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, 'app.log')
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 2_000_000:
+            os.replace(path, path + '.1')
+    except OSError:
+        pass
+    return path
+
+
+def _fatal(title, text):
+    """没有任何界面时把致命错误弹出来"""
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run(argv):
+    from manual import APP_DATE, APP_VERSION
+    from ui import FishingApp
+
+    app = FishingApp(log_file=_log_path())
+    app.install_log_tee()
+
+    def on_error(exc_type, exc, tb):
+        import traceback
+        app.log('未捕获的异常：' + ''.join(traceback.format_exception(exc_type, exc, tb)), 'err')
+
+    sys.excepthook = on_error
+    threading.excepthook = lambda args: on_error(args.exc_type, args.exc_value, args.exc_traceback)
+
+    app.serve()
+    app.log(f'{APP_NAME} V{APP_VERSION} ({APP_DATE}) 启动，本地服务端口 {app.port}')
+    if '--serve' in argv:
+        print(f'URL={app.url}', flush=True)
+        app.wait()
+        app.close()
+        return 0
+
+    try:
+        import webview
+    except Exception as e:  # noqa: BLE001
+        app.log(f'桌面窗口组件不可用（{e}），改用浏览器打开', 'warn')
+        webview = None
+    if webview is None or '--browser' in argv:
+        webbrowser.open(app.url)
+        app.wait()
+        app.close()
+        return 0
+
+    window = webview.create_window(f'{APP_NAME} V{APP_VERSION} ({APP_DATE})', app.url, width=1120, height=780,
+                                   min_size=(940, 640), background_color='#0b0f17', text_select=True)
+
+    def on_closing():
+        if app.status in ('connecting', 'running', 'stopping', 'preview'):
+            answer = window.evaluate_js('confirm("正在运行中，确定要停止并退出吗？")')
+            if not answer or str(answer).lower() in ('false', '0', 'none'):
+                return False
+        app.shutdown()
+        return True
+
+    window.events.closing += on_closing
+    result = {}
+
+    def ui_selftest():
+        import time
+        time.sleep(3)
+        try:
+            result['dom'] = window.evaluate_js(
+                "document.getElementById('statusText').textContent + '|' + document.querySelectorAll('.field').length"
+                " + '|' + document.querySelectorAll('.manual .card').length + '|' + document.querySelectorAll('.step').length")
+            window.evaluate_js("fetch('/api/state',{headers:{'X-Token':new URLSearchParams(location.search).get('t')}})"
+                               ".then(r=>r.json()).then(s=>{window.__st=JSON.stringify(s)}); 1")
+            import time as _t
+            _t.sleep(0.6)
+            result['api'] = window.evaluate_js('window.__st')
+        except Exception as e:  # noqa: BLE001
+            result['error'] = repr(e)
+        window.destroy()
+
+    if '--uitest' in argv:
+        window.events.loaded += lambda: threading.Thread(target=ui_selftest, daemon=True).start()
+    try:
+        webview.start(gui='edgechromium', debug='--debug' in argv)
+    except Exception as e:  # noqa: BLE001
+        app.log(f'桌面窗口启动失败（{e}），改用浏览器打开', 'err')
+        webbrowser.open(app.url)
+        app.wait()
+    app.shutdown()
+    app.close()
+    if '--uitest' in argv:
+        print('UITEST', result, flush=True)
+        return 0 if result.get('dom') and result.get('api') and 'error' not in result else 1
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if '--selfcheck' in argv:
+        import selfcheck
+        return selfcheck.run()
+    try:
+        return run(argv)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        _fatal(APP_NAME, f'程序启动失败：{e}')
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

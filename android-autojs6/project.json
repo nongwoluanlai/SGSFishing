@@ -1,0 +1,46 @@
+{
+  "abis": [
+    "arm64-v8a"
+  ],
+  "assets": [],
+  "build": {
+    "id": "6637E34E-104",
+    "number": 104,
+    "time": 1796040917872
+  },
+  "useFeatures": [],
+  "launchConfig": {
+    "launcherVisible": true,
+    "logsVisible": true,
+    "runOnBoot": false,
+    "splashVisible": true,
+    "slug": "Powered by AutoJs6"
+  },
+  "libs": [
+    "OpenCV"
+  ],
+  "main": "main.js",
+  "name": "三国杀钓鱼助手-乱来版",
+  "packageName": "com.nwll.sgsfishing",
+  "permissions": [
+    "android.permission.CAPTURE_VIDEO_OUTPUT",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+    "android.permission.INTERNET",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+    "android.permission.SYSTEM_ALERT_WINDOW",
+    "android.permission.WAKE_LOCK",
+    "android.permission.WRITE_EXTERNAL_STORAGE"
+  ],
+  "signatureScheme": "V1 + V2",
+  "versionCode": 100,
+  "versionName": "1.0.0",
+  "ignore": [
+    "build"
+  ]
+}
