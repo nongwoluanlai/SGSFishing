@@ -2,7 +2,7 @@
 """多模拟器采集与触控后端。
 
 支持三种后端（auto 模式自动按优先级选择）：
-1. mumu_ipc ：MuMu 12 / MuMu Nx 原生共享内存接口（external_renderer_ipc.dll）
+1. mumu_ipc ：MuMu Android 12 / 15 原生共享内存接口（external_renderer_ipc.dll）
               单帧 ~1ms、无 H.264 压缩色偏、极低 CPU、支持最小化、原生触控零 ADB 延迟。
 2. window   ：Windows PrintWindow(PW_RENDERFULLCONTENT) 窗口直采 + ADB/scrcpy 触控
               兼容雷电 / 蓝叠 / 夜神 / 逍遥 / MuMu 等所有主流模拟器，无视频编解码开销、无压缩色偏。
@@ -96,7 +96,7 @@ class _BackendClient:
         self.resolution = None
 
 
-# ---------- 1. MuMu 12 / Nx 原生 IPC 后端 ----------
+# ---------- 1. MuMu Android 12 / 15 原生 IPC 后端 ----------
 
 def _mumu_registry_paths():
     """从当前用户及系统的卸载信息读取 MuMu 安装位置（兼容 32/64 位注册表）。"""
@@ -127,7 +127,7 @@ def _mumu_registry_paths():
 
 
 def _find_mumu_roots():
-    """查找本机 MuMu 12 / Nx 安装根目录"""
+    """查找本机 MuMu 安装根目录（Android 12 / 15 共用）。"""
     roots = []
     seen = set()
 
@@ -197,6 +197,7 @@ def _locate_mumu_dll_and_manager(root):
         os.path.join(root, 'nx_main', 'sdk', 'external_renderer_ipc.dll'),
         os.path.join(root, 'shell', 'sdk', 'external_renderer_ipc.dll'),
         os.path.join(root, 'shell', 'external_renderer_ipc.dll'),
+        os.path.join(root, 'nx_device', '15.0', 'shell', 'sdk', 'external_renderer_ipc.dll'),
         os.path.join(root, 'nx_device', '12.0', 'shell', 'sdk', 'external_renderer_ipc.dll'),
     ]
     mgr_cands = [
@@ -247,7 +248,7 @@ def _choose_mumu_index(instances, port):
             return int(running[0]['index'])
         except (TypeError, ValueError):
             pass
-    # 3) 按 MuMu 12 标准端口规律 (16384 + 32 * idx) 推算
+    # 3) 按 MuMu 标准端口规律 (16384 + 32 * idx) 推算
     if int(port) >= 16384 and (int(port) - 16384) % 32 == 0:
         idx = (int(port) - 16384) // 32
         for it in running:
@@ -260,7 +261,7 @@ def _choose_mumu_index(instances, port):
 
 
 class MuMuIPCBackend:
-    """MuMu 12 / MuMu Nx 原生共享内存直采 + 原生 IPC 触控"""
+    """MuMu Android 12 / 15 原生共享内存直采 + 原生 IPC 触控"""
 
     name = 'mumu_ipc'
     label = 'MuMu 原生直采'
@@ -285,7 +286,7 @@ class MuMuIPCBackend:
     def _connect(self):
         roots = _find_mumu_roots()
         if not roots:
-            raise RuntimeError('未检测到运行中的 MuMu 12 / Nx 模拟器')
+            raise RuntimeError('未检测到可用的 MuMu 安装目录（需要原生 SDK 和 MuMuManager）')
         last_err = '未找到匹配的运行中 MuMu 实例'
         for root in roots:
             dll_path, mgr_path = _locate_mumu_dll_and_manager(root)

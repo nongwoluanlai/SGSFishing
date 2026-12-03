@@ -241,6 +241,9 @@ def test_mumu_discovery():
     device = os.path.join(root, 'nx_device', '12.0', 'shell', 'MuMuNxDevice.exe')
     device_dll = os.path.join(root, 'nx_device', '12.0', 'shell', 'sdk', 'external_renderer_ipc.dll')
     layout = [main, device, device_dll, os.path.join(root, 'nx_main', 'MuMuManager.exe')]
+    device15 = os.path.join(root, 'nx_device', '15.0', 'shell', 'MuMuNxDevice.exe')
+    dll15 = os.path.join(root, 'nx_device', '15.0', 'shell', 'sdk', 'external_renderer_ipc.dll')
+    layout15 = [device15, dll15, os.path.join(root, 'nx_main', 'MuMuManager.exe')]
     common = os.path.normpath(r'C:\Program Files\Netease\MuMu')
     common_layout = [os.path.join(common, 'nx_main', 'sdk', 'external_renderer_ipc.dll'),
                      os.path.join(common, 'nx_main', 'MuMuManager.exe')]
@@ -249,6 +252,8 @@ def test_mumu_discovery():
     cases = [
         ('非零退出码仍使用有效进程路径', layout, main, [], 1, [root]),
         ('设备子目录向上定位管理器', layout, device, [], 0, [root]),
+        ('仅 Android 15 设备 SDK 的安装目录', layout15, device15, [], 0, [root]),
+        ('Android 15 无进程时读取安装注册表', layout15, '', [root], 0, [root]),
         ('中文路径、UTF-8 BOM 与重复进程去重', layout, '\ufeff' + device + '\r\n' + main,
          [root], 0, [root]),
         ('无进程时读取自定义安装注册表', layout, '', [root], 0, [root]),
@@ -267,6 +272,14 @@ def test_mumu_discovery():
                       side_effect=lambda p: os.path.normcase(os.path.normpath(p)) in existing):
             roots = backends._find_mumu_roots()
         check('MuMu 目录发现：' + name, roots == expected, str(roots))
+
+    mixed = [
+        {'index': '0', 'android_version': '15.0', 'adb_port': 16384, 'is_android_started': True},
+        {'index': '1', 'android_version': '12.0', 'adb_port': 16416, 'is_android_started': True},
+    ]
+    for port, expected in ((16384, 0), (16416, 1), (7555, None)):
+        actual = backends._choose_mumu_index(mixed, port)
+        check(f'MuMu 12/15 混合多开：端口 {port}', actual == expected, str(actual))
 
 
 # ---------------------------------------------------------------- 遛鱼画面识别
