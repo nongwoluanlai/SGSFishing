@@ -98,6 +98,34 @@ class _BackendClient:
 
 # ---------- 1. MuMu 12 / Nx 原生 IPC 后端 ----------
 
+def _mumu_registry_paths():
+    """从当前用户及系统的卸载信息读取 MuMu 安装位置（兼容 32/64 位注册表）。"""
+    if os.name != 'nt':
+        return []
+    import winreg
+
+    paths = []
+    uninstall = r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, uninstall, 0, winreg.KEY_READ | view) as parent:
+                    for i in range(winreg.QueryInfoKey(parent)[0]):
+                        name = winreg.EnumKey(parent, i)
+                        if 'mumu' not in name.lower():
+                            continue
+                        try:
+                            with winreg.OpenKey(parent, name) as key:
+                                path, _ = winreg.QueryValueEx(key, 'InstallLocation')
+                                if isinstance(path, str) and path.strip():
+                                    paths.append(os.path.expandvars(path.strip().strip('"')))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return paths
+
+
 def _find_mumu_roots():
     """查找本机 MuMu 12 / Nx 安装根目录"""
     roots = []
@@ -106,42 +134,51 @@ def _find_mumu_roots():
     def _add(p):
         if not p:
             return
-        norm = os.path.normpath(p)
-        low = norm.lower()
-        if low not in seen and os.path.isdir(norm):
-            seen.add(low)
-            roots.append(norm)
+        cur = os.path.normpath(p)
+        # 设备子目录有 SDK 却没有管理器，必须向上找到完整的安装根目录。
+        for _ in range(6):
+            low = os.path.normcase(cur)
+            if low in seen:
+                return
+            dll, manager = _locate_mumu_dll_and_manager(cur)
+            if dll and manager:
+                seen.add(low)
+                roots.append(cur)
+                return
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return
+            cur = parent
 
     # 1) 从正在运行的 MuMu 进程反查安装目录
     if os.name == 'nt':
         try:
-            out = subprocess.check_output(
+            result = subprocess.run(
                 ['powershell', '-NoProfile', '-Command',
+                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                  "Get-Process MuMuNxMain,MuMuNxDevice,MuMuPlayer -ErrorAction SilentlyContinue "
                  "| Select-Object -ExpandProperty Path"],
-                timeout=3, stderr=subprocess.DEVNULL, creationflags=0x08000000
-            ).decode('utf-8', errors='ignore')
+                timeout=3, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000,
+                check=False,
+            )
+            # 部分进程名称不存在时 PowerShell 返回 1，但 stdout 仍有有效路径。
+            out = result.stdout.decode('utf-8-sig', errors='replace')
             for line in out.splitlines():
                 p = line.strip()
                 if not p or not os.path.isfile(p):
                     continue
-                cur = os.path.dirname(p)
-                for _ in range(5):
-                    if (os.path.isfile(os.path.join(cur, 'nx_main', 'sdk', 'external_renderer_ipc.dll'))
-                            or os.path.isfile(os.path.join(cur, 'shell', 'sdk', 'external_renderer_ipc.dll'))
-                            or os.path.isfile(os.path.join(cur, 'shell', 'external_renderer_ipc.dll'))):
-                        _add(cur)
-                        break
-                    nxt = os.path.dirname(cur)
-                    if nxt == cur:
-                        break
-                    cur = nxt
+                _add(os.path.dirname(p))
         except Exception:
             pass
 
-    # 2) 常见安装路径
+    # 2) 安装注册表（自定义安装位置、进程路径不可读时仍可发现）
+    for path in _mumu_registry_paths():
+        _add(path)
+
+    # 3) 常见安装路径
     for drive in ('C:', 'D:', 'E:', 'F:'):
         for sub in (
+            r'Program Files\Netease\MuMu',
             r'Program Files\Netease\MuMuPlayer-12.0',
             r'Program Files\Netease\MuMuPlayerGlobal-12.0',
             r'Program Files\Netease\MuMu Player 12',

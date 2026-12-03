@@ -230,6 +230,45 @@ def test_hook_gauge():
           and _choose_mumu_index(insts, 5555) is None)
 
 
+def test_mumu_discovery():
+    """隔离本机安装，回归新版目录、旧版目录及进程查询返回部分结果的情况。"""
+    import subprocess
+    from unittest.mock import patch
+    import backends
+
+    root = os.path.normpath(r'Q:\测试目录\MuMu')
+    main = os.path.join(root, 'nx_main', 'MuMuNxMain.exe')
+    device = os.path.join(root, 'nx_device', '12.0', 'shell', 'MuMuNxDevice.exe')
+    device_dll = os.path.join(root, 'nx_device', '12.0', 'shell', 'sdk', 'external_renderer_ipc.dll')
+    layout = [main, device, device_dll, os.path.join(root, 'nx_main', 'MuMuManager.exe')]
+    common = os.path.normpath(r'C:\Program Files\Netease\MuMu')
+    common_layout = [os.path.join(common, 'nx_main', 'sdk', 'external_renderer_ipc.dll'),
+                     os.path.join(common, 'nx_main', 'MuMuManager.exe')]
+    legacy = [os.path.join(root, 'shell', 'sdk', 'external_renderer_ipc.dll'),
+              os.path.join(root, 'shell', 'MuMuManager.exe')]
+    cases = [
+        ('非零退出码仍使用有效进程路径', layout, main, [], 1, [root]),
+        ('设备子目录向上定位管理器', layout, device, [], 0, [root]),
+        ('中文路径、UTF-8 BOM 与重复进程去重', layout, '\ufeff' + device + '\r\n' + main,
+         [root], 0, [root]),
+        ('无进程时读取自定义安装注册表', layout, '', [root], 0, [root]),
+        ('进程查询超时后仍读取注册表', layout, '', [root], 'timeout', [root]),
+        ('新版默认 MuMu 安装路径', common_layout, '', [], 0, [common]),
+        ('兼容旧版 shell 目录', legacy, '', [root], 0, [root]),
+        ('仅有设备 SDK 不误认成安装根目录', [device, device_dll], device, [], 0, []),
+    ]
+    for name, files, output, registry, exit_code, expected in cases:
+        existing = {os.path.normcase(os.path.normpath(p)) for p in files}
+        result = subprocess.CompletedProcess([], exit_code, output.encode('utf-8'), b'')
+        failure = subprocess.TimeoutExpired('powershell', 3) if exit_code == 'timeout' else None
+        with patch('backends.subprocess.run', return_value=result, side_effect=failure), \
+                patch('backends._mumu_registry_paths', return_value=registry), \
+                patch('backends.os.path.isfile',
+                      side_effect=lambda p: os.path.normcase(os.path.normpath(p)) in existing):
+            roots = backends._find_mumu_roots()
+        check('MuMu 目录发现：' + name, roots == expected, str(roots))
+
+
 # ---------------------------------------------------------------- 遛鱼画面识别
 def test_fish_vision():
     fish, settings = make_fish()
@@ -568,6 +607,7 @@ def main():
     test_coordinate()
     test_control_encoding()
     test_hook_gauge()
+    test_mumu_discovery()
     test_fish_vision()
     test_result()
     test_tension_controller()
