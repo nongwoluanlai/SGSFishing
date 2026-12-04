@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""提竿时机识别（V1.3.0：2 帧定时预测开火 + 跨画质宽容阈值）。
+"""提竿时机识别：连续观测、帧龄补偿与可取消的短时预约。
 
 咬钩后画面偏左区域出现一条竖向量条，金橙色指针在量条内上下匀速移动：
 - 中间红橙段为「完美刺鱼（鱼初始体力 -20%）」；
@@ -9,8 +9,8 @@
 改进要点：
 1. 在宽横向区间 [0.12w, 0.52w] 内自动定位量条，并返回精确 X 坐标供界面精准叠加；
 2. 兼容不同显卡/渲染器（Vulkan/DX/OpenGL）、Limited RGB、H.264 压缩与高分屏；
-3. 支持 2 帧起速估计 + 精确未来时刻定时开火（fire_at），即使老旧设备只有 8~12fps 也能毫秒级命中红心；
-4. 双向跟踪（下行 & 回弹上行），指针被遮挡/漏检时按开条后 0.60s 兜底提竿。
+3. 从实测运动估速，把识别和调度耗时计入落点预测；
+4. 双向跟踪，漏检、折返或观测过期时取消预约；预测目标不等于游戏确认的刺鱼效果。
 """
 import cv2
 import numpy as np
@@ -156,6 +156,8 @@ class HookTracker:
         self.latency = float(latency)
         self.reset()
 
+    MAX_FRAME_AGE = 0.20
+
     def reset(self):
         self.track = []          # (帧时刻, 指针 y)
         self.seen = False
@@ -165,12 +167,21 @@ class HookTracker:
         self.last_speed = None
         self.fire_at = None      # 预测的精准开火时刻（perf_counter）
         self.fire_reason = ''
+        self.last_frame_t = None
+        self.fire_deadline = None
+        self.fired = False
 
     def due(self, now):
         """低帧率定时触发：到达预测开火时刻即返回决策字符串，否则返回 ''"""
+        if self.fired or self.last_frame_t is None:
+            return ''
+        if now - self.last_frame_t > self.MAX_FRAME_AGE or (self.fire_deadline is not None and now > self.fire_deadline):
+            self.fire_at = None
+            return ''
         if self.fire_at is not None and now >= self.fire_at:
             reason = self.fire_reason or 'perfect'
             self.fire_at = None
+            self.fired = True
             return reason
         return ''
 
@@ -178,7 +189,7 @@ class HookTracker:
         """2 帧起估速，多帧平滑；自动识别下行与触底折返上行"""
         n = len(self.track)
         if n < 2:
-            return 250.0 * scale if self.last_speed is None else self.last_speed
+            return None
         # 检测是否刚发生折返（最近两步反向）
         if n >= 3:
             dy_prev = self.track[-2][1] - self.track[-3][1]
@@ -190,29 +201,41 @@ class HookTracker:
         dy = self.track[-1][1] - self.track[0][1]
         if dt >= 0.025 and abs(dy) >= 2.5 * scale:
             raw = dy / dt
-            sign = 1.0 if raw >= 0 else -1.0
-            spd = sign * min(max(abs(raw), 150.0 * scale), 360.0 * scale)
-            if self.last_speed is not None and self.last_speed * spd > 0:
-                spd = 0.45 * self.last_speed + 0.55 * spd
+            if abs(raw) > 1200.0 * scale:
+                self.track = self.track[-1:]
+                self.last_speed = None
+                return None
+            # 不再把慢指针强行当作 150px/s，也不把快指针截成 360px/s。
+            spd = raw
             self.last_speed = spd
             return spd
-        return 250.0 * scale if self.last_speed is None else self.last_speed
+        return None
 
-    def feed(self, t_frame, pointer, zones, height):
+    def feed(self, t_frame, pointer, zones, height, now=None):
+        now = t_frame if now is None else now
+        if self.fired or (self.last_frame_t is not None and t_frame <= self.last_frame_t):
+            return ''
+        self.last_frame_t = t_frame
+        self.fire_at = self.fire_deadline = None
+        if now - t_frame > self.MAX_FRAME_AGE:
+            self.track = []
+            self.last_speed = None
+            return ''
+        scale = height / 448.0
         if zones and self.gauge_first_t is None:
             self.gauge_first_t = t_frame
         if zones and len(zones) >= 2:
-            if self.fixed_zones is None or (pointer is not None and (pointer < zones[0][0] - 8 or pointer > zones[1][1] + 8)):
+            if self.fixed_zones is None or (pointer is not None and (pointer < zones[0][0] - 8 * scale or pointer > zones[1][1] + 8 * scale)):
+                if self.fixed_zones is not None and abs(zones[0][0] - self.fixed_zones[0][0]) > 12 * scale:
+                    self.track = []
+                    self.last_speed = None
                 self.fixed_zones = zones
-        if pointer is None:
-            if self.seen:
-                self.missing += 1
-                if not zones or self.missing >= 5:
-                    self.fire_at = None
-                    return 'gone'
-                return ''
-            if self.gauge_first_t is not None and zones and t_frame - self.gauge_first_t >= 0.60:
-                return 'gauge_timer'
+        if pointer is None or not zones:
+            self.missing += 1
+            # 漏检不等于到达命中区：取消预约，等待新的有效观测。
+            if self.missing >= 3:
+                self.track = []
+                self.last_speed = None
             return ''
 
         self.seen = True
@@ -221,14 +244,19 @@ class HookTracker:
         if not use_zones or len(use_zones) < 2:
             return ''
 
-        if not self.track or pointer != self.track[-1][1] or t_frame - self.track[-1][0] >= 0.015:
+        if not self.track or abs(pointer - self.track[-1][1]) >= 2 * scale:
             self.track.append((t_frame, pointer))
             self.track = self.track[-6:]
+        elif t_frame - self.track[-1][0] > self.MAX_FRAME_AGE:
+            self.track = [(t_frame, pointer)]
+            self.last_speed = None
 
-        scale = height / 448.0
         speed = self._estimate_speed(scale)
+        if speed is None:
+            return ''
 
-        y_pred = pointer + speed * self.latency
+        # 帧已经在识别/调度中花费的时间与输入延迟都要补偿。
+        y_pred = pointer + speed * (self.latency + max(0.0, now - t_frame))
         (top0, top1), (bot0, bot1) = use_zones[0], use_zones[1]
         band0, band1 = top0, bot1
         bull0, bull1 = (top1, bot0) if bot0 > top1 else (band0, band1)
@@ -236,29 +264,25 @@ class HookTracker:
         tol = max(6.0 * scale, 0.35 * (bull1 - bull0))
 
         # 精确预约到达红心的未来开火时刻（仅在已有 ≥2 帧实测速度且正朝向红心移动时预约）
-        self.fire_at = None
         if len(self.track) >= 2 and self.last_speed is not None:
             eta = (bullseye - pointer) / speed - self.latency
-            if 0.0 < eta <= 0.45:
+            if now < t_frame + eta <= now + self.MAX_FRAME_AGE:
                 self.fire_at = t_frame + eta
+                self.fire_deadline = self.fire_at + min(0.035, (bull1 - bull0) / (2 * abs(speed)))
                 self.fire_reason = 'perfect'
 
         if speed > 0:
             if bullseye - tol <= y_pred <= band1 - 2:
                 self.fire_at = None
+                self.fired = True
                 if bull0 - 2 <= y_pred <= bull1 + 2:
                     return 'perfect'
                 return 'top' if y_pred < bull0 else 'bottom'
-            if self.gauge_first_t is not None and t_frame - self.gauge_first_t > 3.5 and y_pred > band1:
-                self.fire_at = None
-                return 'late'
         else:
             if band0 + 2 <= y_pred <= bullseye + tol:
                 self.fire_at = None
+                self.fired = True
                 if bull0 - 2 <= y_pred <= bull1 + 2:
                     return 'perfect'
                 return 'top' if y_pred < bull0 else 'bottom'
-            if self.gauge_first_t is not None and t_frame - self.gauge_first_t > 3.5 and y_pred < band0:
-                self.fire_at = None
-                return 'late'
         return ''

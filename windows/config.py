@@ -26,8 +26,8 @@ FIELDS = [
      '自动择优（推荐）：优先 MuMu 原生直采（~1ms 零压缩），其次通用窗口直采（兼容雷电/蓝叠/夜神），最后 scrcpy 兜底'),
     ('tension', 'progress_tracking', '张力上限', 0.85, 0.55, 0.95, 0.01,
      '自动调参允许到达的最高张力。断线点约 0.95，建议不超过 0.85；自动调参从 0.84 起步逐竿微调，封顶 0.88'),
-    ('tension', 'burst_force', '爆发张力', 0.80, 0.0, 1.0, 0.01,
-     '张力条竖针（爆发点）处可触发爆发，脚本会自动识别竖针，识别不到时才用这个值'),
+    ('tension', 'burst_force', '高张力参考线', 0.80, 0.0, 1.0, 0.01,
+     '仪表盘上的张力参考位置，不限制爆发；爆发能量满后自动按住收线按钮上滑'),
     ('tension', 'auto_tune', '自动调参', True, None, None, None,
      '按每竿结果自动微调张力上限，并把学到的延迟、增益保存到配置文件'),
     ('timing', 'hook_offset_ms', '提竿微调 (毫秒)', 0, -120, 120, 5,
@@ -147,7 +147,7 @@ def sanitize(settings):
     for key, value in (settings or {}).items():
         if key == 'adaptive':
             if isinstance(value, dict):
-                adaptive = {k: float(v) for k, v in value.items() if k in ('ceiling', 'g', 'd', 'L', 'L_mean')}
+                adaptive = {k: float(v) for k, v in value.items() if k in ('ceiling', 'g', 'd', 'L', 'L_mean', 'policy_version')}
             continue
         if key not in FIELD_TYPES:
             continue

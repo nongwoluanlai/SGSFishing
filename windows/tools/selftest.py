@@ -209,10 +209,12 @@ def test_hook_gauge():
     out = [tracker.feed(i / 30.0, 100 + 8 * i, [(190, 212), (238, 260)], 448) for i in range(0, 20)]
     check('HookTracker 起始段不触发', all(o == '' for o in out[:5]))
 
-    # 低帧率（10fps，每帧间隔 100ms）下仅靠 2 帧速度即可定时预约精准命中红心
+    # 低帧率下持续观测，只预约最新帧后 200ms 内的有效窗口。
     t_low = HookTracker(latency=0.04)
     d1 = t_low.feed(0.0, 110.0, [(190, 212), (238, 260)], 448)
     d2 = t_low.feed(0.1, 134.0, [(190, 212), (238, 260)], 448)  # 240 px/s
+    t_low.feed(0.2, 158.0, [(190, 212), (238, 260)], 448)
+    t_low.feed(0.3, 182.0, [(190, 212), (238, 260)], 448)
     fire_at = t_low.fire_at
     land_low = (134.0 + 240.0 * (fire_at - 0.1 + 0.04)) if fire_at is not None else -1
     check('HookTracker 10fps 低帧率 2 帧定时预约命中红心',
@@ -438,12 +440,12 @@ def test_adaptive_ceiling():
     from tension import AdaptiveCeiling
     a = AdaptiveCeiling(0.85)
     check('自适应上限初值', abs(a.ceiling - 0.84) < 1e-9, f'{a.ceiling:.2f}')
-    c, _ = a.on_result(True, 0.82, 0)
+    c, _ = a.on_result('caught', 0.82, 0)
     check('上鱼顺利 → 上限上调至设定值', abs(c - 0.85) < 1e-9, f'{c:.2f}')
-    c, _ = a.on_result(False, 0.97, 2)
+    c, _ = a.on_result('broke', 0.97, 2)
     check('断线 → 上限 -0.07', abs(c - 0.78) < 1e-9, f'{c:.2f}')
     for _ in range(10):
-        c, _ = a.on_result(True, 0.70, 0)
+        c, _ = a.on_result('caught', 0.70, 0)
     check('连续上鱼也封顶在设定值', abs(c - 0.85) < 1e-9, f'{c:.2f}')
     b = AdaptiveCeiling(0.95)
     check('设定值高于 0.88 时按 0.88 封顶', abs(b.nominal - 0.88) < 1e-9, f'{b.nominal:.2f}')
@@ -505,6 +507,7 @@ def _http(method, path, token, body=None):
 def test_ui_api():
     import config
     import ui
+    from manual import APP_DATE
     global PORT
     app = ui.FishingApp()
     PORT = app.serve()
@@ -534,7 +537,7 @@ def test_ui_api():
         check('接口：关闭自动调参后上限等于设定值', json.loads(body)['ceiling'] == 0.8)
         code, body, _ = _http('POST', '/api/settings/load', token)
         check('接口：读取不存在的配置文件返回失败', code == 200 and json.loads(body)['ok'] is False)
-        config.write(dict(app.settings, adaptive={'ceiling': 0.7, 'g': 0.02, 'd': 0.1, 'L': 0.2, 'L_mean': 0.18}),
+        config.write(dict(app.settings, adaptive={'ceiling': 0.7, 'g': 0.02, 'd': 0.1, 'L': 0.2, 'L_mean': 0.18, 'policy_version': 2}),
                     config.config_path())
         code, body, _ = _http('POST', '/api/settings/load', token)
         check('接口：读取配置文件', json.loads(body)['ok'] and json.loads(body)['settings']['port'] == 16384)
@@ -551,7 +554,7 @@ def test_ui_api():
         check('接口：恢复默认', json.loads(body)['settings'] == config.default_settings())
         code, body, _ = _http('GET', '/api/manual', token)
         m = json.loads(body)
-        check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == '2026-11-29')
+        check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == APP_DATE)
         check('接口：标题包含乱来版标识', '乱来版' in ui.APP_NAME)
         code, body, _ = _http('GET', '/api/gate', token)
         g = json.loads(body)

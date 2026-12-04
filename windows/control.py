@@ -58,6 +58,20 @@ class MuMuController:
         self._controller.control.touch(real[0], real[1], scrcpy.ACTION_DOWN, 1)
         self._controller.control.touch(real[0], real[1], scrcpy.ACTION_UP, 1)
 
+    def burst(self, target_pos, distance):
+        """按住收线按钮再向上滑动，全程使用同一手指，异常时也确保抬起。"""
+        x, y = self.coordinate.get_coordinate(*target_pos)
+        end_y = max(0, round(y - distance))
+        control = self._controller.control
+        control.touch(x, y, scrcpy.ACTION_DOWN, 1)
+        try:
+            self.timer.wait(0.08)
+            for step in range(1, 13):
+                control.touch(x, round(y + (end_y - y) * step / 12), scrcpy.ACTION_MOVE, 1)
+                self.timer.wait(0.015)
+        finally:
+            control.touch(x, end_y, scrcpy.ACTION_UP, 1)
+
     def mouse_click(self, target_pos):
         self.click(target_pos)
 

@@ -195,7 +195,7 @@ class FishingApp:
         self.status = 'idle'
         self.message = ''
         self.settings = config.default_settings()
-        self.counters = {'casts': 0, 'caught': 0, 'broke': 0, 'missed': 0}
+        self.counters = {'casts': 0, 'caught': 0, 'broke': 0, 'missed': 0, 'unknown': 0}
         self.session = None
         self.fish = None
         self.cap = None
@@ -247,9 +247,15 @@ class FishingApp:
                 self.counters['broke'] += 1
             elif outcome == 'missed':
                 self.counters['missed'] += 1
+            else:
+                self.counters['unknown'] += 1
+            if stats.get('adaptive'):
+                self.settings['adaptive'] = dict(stats['adaptive'])
+            # 同一临界区发布结算统计和日志，仪表盘不再先看到一半结果。
+            for message in stats.get('messages', []):
+                self.log(message)
         adaptive = stats.get('adaptive')
         if adaptive:
-            self.settings['adaptive'] = dict(adaptive)
             if os.path.exists(config.config_path()) or self.settings.get('load_save'):
                 try:
                     config.write(self.settings)
@@ -270,7 +276,7 @@ class FishingApp:
         with self.lock:
             self.settings = settings
             if kind == 'fishing':
-                self.counters = {'casts': 0, 'caught': 0, 'broke': 0, 'missed': 0}
+                self.counters = {'casts': 0, 'caught': 0, 'broke': 0, 'missed': 0, 'unknown': 0}
         self.session = Session(self, settings, kind)
         self.log('开始钓鱼' if kind == 'fishing' else '测试连接（仅预览）')
         self.session.start()
@@ -350,7 +356,7 @@ class FishingApp:
                 'tension': None, 'burst': None, 'pred': None, 'clicks': 0, 'fps': 0.0,
                 'fishing': False, 'kill': False, 'pointer': None, 'marker': None,
                 'ceiling': 0.0, 'burst_force': float(self.settings.get('burst_force', 0.8)),
-                'calibrated': False, 'model': {}, 'phase': ['idle', '未开始'], 'casts': 0,
+                'calibrated': False, 'model': {}, 'phase': ['idle', '未开始'], 'casts': 0, 'current_cast': 0,
             }
             st.update(self.counters)
             fish, session = self.fish, self.session
@@ -358,26 +364,28 @@ class FishingApp:
             runner = session.runner
             ctl = runner.ctl
             st['phase'] = list(runner.phase)
+            st['current_cast'] = runner.current_cast
             st['ceiling'] = round(float(runner.tuner.ceiling), 3)
             st['clicks'] = ctl.n_clicks
             st['model'] = ctl.model()
             st['calibrated'] = ctl.n_gain > 0 and ctl.n_lat > 0
-            if ctl.frames:
+            if ctl.frames and runner.phase[0] == 'fight':
                 st['pred'] = round(max(0.0, float(ctl.predict(time.perf_counter()))), 3)
         else:
             adaptive = self.settings.get('adaptive') if isinstance(self.settings.get('adaptive'), dict) else None
-            saved = adaptive.get('ceiling') if adaptive and self.settings.get('auto_tune', True) else None
-            st['ceiling'] = round(float(AdaptiveCeiling(self.settings.get('progress_tracking', 0.85), saved).ceiling), 3)
+            tuner = AdaptiveCeiling.from_settings(self.settings)
+            st['ceiling'] = round(tuner.ceiling if self.settings.get('auto_tune', True) else tuner.nominal, 3)
             st['model'] = {k: adaptive.get(k) for k in ('g', 'd', 'L')} if adaptive else {}
             st['calibrated'] = bool(adaptive and 'L' in adaptive)
         if fish is not None and self.settings.get('region'):
-            st['fishing'] = bool(fish.start_fish)
+            observation = fish.snapshot()
+            st['fishing'] = observation['fishing'] and time.perf_counter() - observation['time'] <= 0.45
             # 只有遛鱼中（左上角有沙漏）时才有张力条，其它画面不显示读数
-            st['tension'] = round(float(fish.force), 3) if st['fishing'] else None
-            st['burst'] = round(float(fish.cy_progress), 3) if st['fishing'] else None
-            st['kill'] = bool(fish.start_kill)
-            st['pointer'] = None if fish.hook_pointer is None else round(float(fish.hook_pointer), 1)
-            st['marker'] = None if fish.marker is None else round(float(fish.marker), 3)
+            st['tension'] = round(observation['force'], 3) if st['fishing'] else None
+            st['burst'] = round(observation['burst'], 3) if st['fishing'] else None
+            st['kill'] = observation['kill']
+            st['pointer'] = None if observation['pointer'] is None else round(observation['pointer'], 1)
+            st['marker'] = None if observation['marker'] is None else round(observation['marker'], 3)
             t, v, fps = self._fps
             version = fish.frame_version
             if v > version:                       # 换了新的会话：重新统计
@@ -390,8 +398,14 @@ class FishingApp:
             st['fps'] = round(fps, 1)
         return st
 
+    def telemetry(self, since=0):
+        """状态和增量日志组成一个响应；前端只发一个串行轮询。"""
+        with self.lock:
+            lines = self.logs_since(since)
+            return {'state': self.state(), 'lines': lines, 'next': lines[-1][0] if lines else since}
+
     def preview_jpeg(self):
-        """最新一帧画面，叠加张力条 / 爆发进度 / 斩杀区 / 爆发点 / 提竿量条的识别框"""
+        """最新一帧画面，叠加张力条 / 爆发进度 / 斩杀区 / 参考竖针 / 提竿量条的识别框"""
         if self.status == 'running' and self.settings.get('perf_mode'):
             return None
         now = time.perf_counter()
@@ -579,6 +593,9 @@ class FishingApp:
                         self._send(200, f.read(), ctype)
                 elif path == '/api/state':
                     self._send(200, app.state())
+                elif path == '/api/telemetry':
+                    params = dict(p.split('=', 1) for p in query.split('&') if '=' in p)
+                    self._send(200, app.telemetry(int(params.get('since', 0))))
                 elif path == '/api/logs':
                     params = dict(p.split('=', 1) for p in query.split('&') if '=' in p)
                     since = int(params.get('since', 0))

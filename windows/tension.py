@@ -258,36 +258,43 @@ class TensionController:
 class AdaptiveCeiling:
     """按每竿结果自动微调张力上限。
 
-    - 原版跟踪值为 0.90、断线点约 0.95、爆发竖针约 0.80；
-    - 默认从 0.80 起步（既能迅速拉高张力并攒爆发，又留有约 0.15 安全余量）；
+    - 原版跟踪值为 0.90、断线点约 0.95；
+    - 默认从 0.84 起步；
     - 上鱼顺利：逐步上调到用户设定值（最高 0.88）；
-    - 断线（实测张力冲到 0.92 以上或超调过多）：下调求稳。
+    - 只有明确识别到断线才下调；未确认的结算和提竿脱钩不惩罚张力。
     """
 
     FLOOR = 0.55
     START = 0.84
     MAX_CEILING = 0.88
+    POLICY_VERSION = 2
+
+    @classmethod
+    def from_settings(cls, settings):
+        adaptive = settings.get('adaptive') or {}
+        # 旧策略把未知结算当作失败，不能继续沿用被连续扣到 0.55 的学习结果。
+        saved = adaptive.get('ceiling') if adaptive.get('policy_version') == cls.POLICY_VERSION else None
+        return cls(settings.get('progress_tracking', 0.85), saved if settings.get('auto_tune', True) else None)
 
     def __init__(self, nominal, ceiling=None):
         self.nominal = min(max(self.FLOOR + 0.05, float(nominal)), self.MAX_CEILING)
         self.ceiling = min(max(float(ceiling if ceiling is not None else self.START), self.FLOOR), self.nominal)
 
-    def on_result(self, caught, max_force, overshoots):
-        """返回 (新上限, 调整说明)；caught: 这一竿是否上鱼"""
+    def on_result(self, outcome, max_force, overshoots):
+        """返回 (新上限, 调整说明)，必须传入已识别的结果而非布尔值。"""
         old = self.ceiling
-        if caught:
-            if max_force <= self.ceiling + 0.03:
+        if outcome == 'caught':
+            if max_force < 0.90:
                 self.ceiling = min(self.nominal, self.ceiling + 0.03)
-                why = '上鱼顺利，张力上限 +0.03'
+                why = '确认上鱼，张力峰值安全'
             else:
-                why = '上鱼，但张力曾冲高，张力上限保持不变'
-        elif max_force >= 0.92 or overshoots >= 3:
-            self.ceiling = max(self.FLOOR, self.ceiling - 0.07)
-            why = '张力过大断线，张力上限 -0.07'
-        elif max_force < self.ceiling - 0.15:
-            self.ceiling = min(self.nominal, self.ceiling + 0.03)
-            why = '未上鱼且张力偏低，张力上限 +0.03'
+                why = '确认上鱼，但张力峰值偏高'
+        elif outcome == 'broke':
+            step = 0.07 if max_force >= 0.92 else 0.04
+            self.ceiling = max(self.FLOOR, self.ceiling - step)
+            why = '确认断线，下调张力'
         else:
-            self.ceiling = max(self.FLOOR, self.ceiling - 0.04)
-            why = '未上鱼，张力上限 -0.04 求稳'
-        return self.ceiling, (f'{why}：{old:.2f} → {self.ceiling:.2f}' if abs(old - self.ceiling) > 1e-9 else why)
+            why = '脱钩不调整遛鱼张力' if outcome == 'missed' else '结算未确认，不调整张力'
+        delta = self.ceiling - old
+        return self.ceiling, (f'{why}，张力上限 {delta:+.2f}：{old:.2f} → {self.ceiling:.2f}'
+                              if abs(delta) > 1e-9 else f'{why}，张力上限保持 {old:.2f}')
