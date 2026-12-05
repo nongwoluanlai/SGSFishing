@@ -5,6 +5,7 @@ result_crab/burst_full 来自 MuMu Android 12 原生录帧；result_wide/hook_mo
 """
 import json
 import os
+import random
 from pathlib import Path
 import sys
 import tempfile
@@ -22,11 +23,11 @@ sys.path.insert(0, str(ROOT))
 
 import config
 import scrcpy
-from control import MuMuController
-from hook import HookTracker
+from control import MuMuController, ReelRhythm
+from hook import HookTiming, HookTracker
 from result import ResultDetector
 from runner import BurstGate, FishingRunner
-from tension import AdaptiveCeiling
+from tension import AdaptiveCeiling, TensionController
 from ui import FishingApp
 
 
@@ -108,7 +109,8 @@ class FishingRegressions(unittest.TestCase):
             return dict(version=version[0], time=clock[0], burst=1., force=.42,
                         fishing=not gestures, swing=False)
         runner.fish = SimpleNamespace(snapshot=observation, start_kill=False)
-        runner.work = SimpleNamespace(burst=lambda *args: gestures.append(args), click=lambda _: None)
+        runner.work = SimpleNamespace(burst=lambda *args: gestures.append(args),
+                                      reel_click=lambda pos, hold, on_down: on_down(clock[0]))
         runner.timer = SimpleNamespace(wait=lambda delay: clock.__setitem__(0, clock[0] + max(delay, .04)))
         with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
             runner._fight()
@@ -318,12 +320,302 @@ class FishingRegressions(unittest.TestCase):
                 fired = now
                 break
             if i + 1 < len(rows) and tracker.fire_at is not None and tracker.fire_at < rows[i + 1]['t'] + .06:
-                fired = tracker.fire_at if tracker.due(tracker.fire_at) else None
+                scheduled = tracker.fire_at
+                fired = scheduled if tracker.due(scheduled) else None
                 if fired is not None:
                     break
         self.assertIsNotNone(fired)
         landing = float(np.interp(fired + .04, [r['t'] for r in rows], [r['pointer'] for r in rows]))
         self.assertTrue(606 <= landing <= 679, landing)
+
+    def test_hook_original_protection_points_and_one_shot(self):
+        zones = [(190, 212), (238, 260)]
+        tracker = HookTracker(.04)
+        tracker.feed(1., None, zones, 448)
+        tracker.feed(1.59, None, zones, 448)
+        self.assertEqual(tracker.protect(1.59), '')
+        tracker.feed(1.60, None, zones, 448)
+        self.assertEqual(tracker.protect(1.60), 'gauge_timer')
+        self.assertEqual(tracker.protect(1.61), '')
+        tracker = HookTracker(.04)
+        tracker.feed(1., 100., zones, 448)
+        for i in range(1, 5):
+            tracker.feed(1. + i / 30, None, zones, 448)
+            self.assertEqual(tracker.protect(1. + i / 30), '')
+        tracker.feed(1.17, None, zones, 448)
+        self.assertEqual(tracker.protect(1.17), 'gone')
+        tracker = HookTracker(.04)
+        tracker.feed(1., 100., zones, 448)
+        tracker.feed(1.04, None, [], 448)
+        self.assertEqual(tracker.protect(1.04), 'gone')
+        tracker = HookTracker(.04)
+        tracker.feed(1., 100., zones, 448)
+        tracker.feed(4.49, 100., zones, 448)
+        self.assertEqual(tracker.protect(4.49), '')
+        tracker.feed(4.50, 100., zones, 448)
+        self.assertEqual(tracker.protect(4.50), 'late')
+
+    def test_hook_lost_pointer_uses_recent_center_time(self):
+        tracker = HookTracker(.04)
+        zones = [(190, 212), (238, 260)]
+        for t, y in [(0., 150.), (.1, 174.), (.2, 198.)]:
+            tracker.feed(t, y, zones, 448)
+        center_at = tracker.center_at
+        self.assertIsNotNone(center_at)
+        for t in (.21, .22, .23, .24, .25):
+            tracker.feed(t, None, zones, 448)
+            self.assertEqual(tracker.protect(t), '')
+        self.assertEqual(tracker.protect(center_at), 'gone')
+        self.assertAlmostEqual(150 + 240 * (center_at + .04), 225.)
+        # 画面停更仍不点击；原最终长超时由 runner 独立保留。
+        tracker = HookTracker(.04)
+        tracker.feed(1., None, zones, 448)
+        self.assertEqual(tracker.protect(2.), '')
+
+    def test_runner_retains_gauge_and_final_blind_timeouts(self):
+        for mode, expected, elapsed in [('gauge', '0.60s', .60), ('blind', '备用延时', 12.),
+                                        ('static', '3.5s', 3.5)]:
+            with self.subTest(mode=mode):
+                runner = self.runner()
+                clock, clicks = [10.], []
+                def observation():
+                    return dict(version=round(clock[0] * 100), time=clock[0], fishing=False,
+                                pointer=100. if mode == 'static' else None,
+                                zones=[] if mode == 'blind' else [(190, 212), (238, 260)])
+                runner.fish = SimpleNamespace(snapshot=observation, image_lock=threading.Lock(), image=None)
+                runner.results = SimpleNamespace(bait_empty=lambda _: False)
+                runner.work = SimpleNamespace(drag=lambda *args: None,
+                                              click=lambda _: clicks.append(clock[0]))
+                runner.timer = SimpleNamespace(wait=lambda _: clock.__setitem__(0, clock[0] + .02))
+                with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+                    how = runner._cast_and_hook()
+                self.assertIn(expected, how)
+                self.assertEqual(len(clicks), 1)
+                self.assertTrue(elapsed <= clicks[0] - 10. <= elapsed + .021)
+
+    @staticmethod
+    def hook_attempt(timing, actual_latency=.10, direction=1, reason='perfect', observe=True):
+        # 匀速轨迹的真实红心为 225；命令到游戏停针延迟由仿真给出。
+        speed = 240. * direction
+        start = 100. if direction > 0 else 350.
+        click = (225. - start) / speed - timing.latency
+        tracker = HookTracker(timing.latency)
+        for t in np.linspace(click - .20, click - .02, 6):
+            tracker.feed(t, start + speed * t, [(190, 212), (238, 260)], 448)
+        tracker.gauge_first_t = 0.
+        timing.begin(tracker, click, reason)
+        landing = start + speed * (click + actual_latency)
+        if observe:
+            for i, delay in enumerate((.01, .05, .09), 1):
+                t = click + actual_latency + delay
+                timing.observe(dict(version=i, time=t, pointer=landing,
+                                    zones=[(190, 212), (238, 260)]), t + .02)
+        return landing
+
+    def test_hook_learning_converges_to_center_in_both_directions(self):
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                timing = HookTiming(.04, 448, 800)
+                errors = []
+                for _ in range(18):
+                    landing = self.hook_attempt(timing, direction=direction)
+                    errors.append(abs(landing - 225.))
+                    before = timing.latency
+                    messages = timing.on_result('caught', True)
+                    self.assertTrue(messages)
+                    self.assertLessEqual(abs(timing.latency - before), .008001)
+                self.assertLess(errors[-1], 1.)
+                self.assertGreater(errors[0], 10.)
+                self.assertEqual(timing.n_latency, 18)
+                self.assertLessEqual(abs(timing.fallback_delay - (125 / 240 - .1)), .01)
+
+    def test_hook_unknown_failure_and_moving_pointer_do_not_teach_latency(self):
+        for outcome, entered in [('ended', True), (None, True), ('caught', False), ('missed', False)]:
+            timing = HookTiming(.04, 448, 800)
+            self.hook_attempt(timing)
+            before = timing.model()
+            self.assertEqual(timing.on_result(outcome, entered), [])
+            self.assertEqual(timing.model(), before)
+        for mode in ('absent', 'moving', 'duplicate', 'stale', 'wrong_zone'):
+            with self.subTest(mode=mode):
+                timing = HookTiming(.04, 448, 800)
+                self.hook_attempt(timing, observe=False)
+                click = timing.pending['click']
+                for i in range(4):
+                    t = click + .11 + .04 * i
+                    zones = [(190, 212), (238, 260)]
+                    if mode == 'wrong_zone':
+                        zones = [(100, 122), (148, 170)]
+                    timing.observe(dict(version=1 if mode == 'duplicate' else i, time=t,
+                                        pointer=None if mode == 'absent' else 239.4 + (8 * i if mode == 'moving' else 0),
+                                        zones=zones), t + (.3 if mode == 'stale' else 0))
+                timing.on_result('caught', True)
+                self.assertEqual(timing.n_latency, 0)
+                self.assertEqual(timing.latency, .04)
+
+    def test_hook_learned_timeout_reverts_on_failed_protection(self):
+        timing = HookTiming(.04, 448, 800)
+        timing.n_timer, timing.timer = 20, .44
+        tracker = HookTracker(.04, fallback_delay=timing.fallback_delay)
+        tracker.feed(0., None, [(190, 212), (238, 260)], 448)
+        tracker.feed(.44, None, [(190, 212), (238, 260)], 448)
+        self.assertEqual(tracker.protect(.44), 'gauge_timer')
+        timing.begin(tracker, .44, 'gauge_timer')
+        self.assertTrue(timing.on_result('missed', False))
+        self.assertEqual(timing.n_timer, 1)
+        self.assertEqual(timing.fallback_delay, .60)
+
+    def test_hook_inconsistent_center_times_restore_original_protection(self):
+        timing = HookTiming(.04, 448, 800)
+        for _ in range(4):
+            self.hook_attempt(timing)
+            timing.on_result('caught', True)
+        self.assertLess(timing.fallback_delay, .60)
+        self.hook_attempt(timing)
+        timing.pending['gauge'] -= .30
+        timing.on_result('caught', True)
+        self.assertEqual(timing.n_timer, 1)
+        self.assertEqual(timing.fallback_delay, .60)
+
+    def test_hook_lost_pointer_retains_motion_for_feedback(self):
+        timing = HookTiming(.04, 448, 800)
+        tracker = HookTracker(.04)
+        zones = [(190, 212), (238, 260)]
+        for t in (0., .04, .08, .12, .16, .20):
+            tracker.feed(t, 150. + 240. * t, zones, 448)
+        center_at = tracker.center_at
+        for t in (.21, .22, .23, .24, .25):
+            tracker.feed(t, None, zones, 448)
+        self.assertFalse(tracker.track)
+        self.assertEqual(tracker.protect(center_at), 'gone')
+        timing.begin(tracker, center_at, 'gone')
+        self.assertIn('speed', timing.pending)
+        self.assertEqual(timing.on_result('missed', True), [])
+
+    def test_hook_stop_learning_at_high_frame_rates_and_rejects_long_gaps(self):
+        for fps in (10, 30, 60, 120):
+            timing = HookTiming(.04, 448, 800)
+            landing = self.hook_attempt(timing, observe=False)
+            click = timing.pending['click']
+            for i, t in enumerate(np.arange(click + .11, click + .45, 1 / fps)):
+                timing.observe(dict(version=i, time=t, pointer=landing,
+                                    zones=[(190, 212), (238, 260)]), t)
+            timing.on_result('caught', True)
+            self.assertEqual(timing.n_latency, 1, fps)
+        timing = HookTiming(.04, 448, 800)
+        landing = self.hook_attempt(timing, observe=False)
+        click = timing.pending['click']
+        for i, delay in enumerate((.11, .40, .70)):
+            timing.observe(dict(version=i, time=click + delay, pointer=landing,
+                                zones=[(190, 212), (238, 260)]), click + delay)
+        timing.on_result('caught', True)
+        self.assertEqual(timing.n_latency, 0)
+
+    def test_hook_model_persistence_and_changed_profile_reset(self):
+        timing = HookTiming(.04, 448, 800)
+        self.hook_attempt(timing)
+        timing.on_result('caught', True)
+        config.write(dict(config.default_settings(), adaptive=timing.model()))
+        saved, error = config.read()
+        self.assertIsNone(error)
+        loaded = HookTiming(.04, 448, 800, saved['adaptive'])
+        self.assertEqual(loaded.model(), timing.model())
+        for base, height, width, offset in [(.095, 448, 800, 0), (.04, 900, 1600, 0),
+                                             (.04, 448, 800, .02)]:
+            reset = HookTiming(base, height, width, saved['adaptive'], offset)
+            self.assertEqual(reset.bias, 0.)
+            self.assertEqual(reset.fallback_delay, .60)
+        bad = config.sanitize({'adaptive': {'hook_bias': 'nan', 'hook_timer': 'bad', 'g': .02}})
+        self.assertEqual(bad['adaptive'], {'g': .02})
+
+    def test_runner_observes_stopped_pointer_before_fight(self):
+        runner = self.runner()
+        self.hook_attempt(runner.hook_timing, observe=False)
+        p = runner.hook_timing.pending
+        clock, version = [p['click'] + .11], [0]
+        landing = p['y'] + p['speed'] * (p['click'] + .10 - p['t'])
+        def observation():
+            version[0] += 1
+            return dict(version=version[0], time=clock[0], pointer=landing,
+                        zones=[(190, 212), (238, 260)], fishing=version[0] > 5)
+        runner.fish = SimpleNamespace(snapshot=observation, image_lock=threading.Lock(), image=None)
+        runner.results = SimpleNamespace(detect=lambda _: (None, None))
+        runner.timer = SimpleNamespace(wait=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+            self.assertTrue(runner._wait_fight_start())
+        self.assertTrue(runner._hook_entered)
+        runner._finish_cast({'outcome': 'caught', 'duration': 10.})
+        self.assertEqual(runner.hook_timing.n_latency, 1)
+        self.assertEqual(runner.settings['adaptive']['hook_n_latency'], 1)
+
+    def test_reel_rhythm_is_bounded_balanced_and_variable(self):
+        rhythm = ReelRhythm(random.Random(13))
+        scales, holds = [], []
+        for _ in range(200):
+            rhythm.advance()
+            scales.append(rhythm.scale)
+            holds.append(rhythm.hold(.10))
+        self.assertAlmostEqual(sum(scales) / len(scales), 1.)
+        self.assertTrue(all(.92 <= scale <= 1.08 for scale in scales))
+        self.assertGreater(max(holds) - min(holds), .005)
+        self.assertTrue(all(.008 <= hold <= .040 for hold in holds))
+
+    def test_reel_press_records_down_before_wait_and_releases_on_error(self):
+        events = []
+        client = SimpleNamespace(control=SimpleNamespace(touch=lambda *args: events.append(args)))
+        work = MuMuController(client, dict(config.default_settings(), region=(800, 448)))
+        work.timer = SimpleNamespace(wait=lambda delay: events.append(('wait', delay)))
+        work.reel_click((.8, .8), .03, lambda t: events.append(('registered', t)))
+        self.assertEqual(events[0][2], scrcpy.ACTION_DOWN)
+        self.assertEqual(events[1][0], 'registered')
+        self.assertEqual(events[2], ('wait', .03))
+        self.assertEqual(events[3][2], scrcpy.ACTION_UP)
+        self.assertEqual(events[0][:2], events[3][:2])
+        events.clear()
+        work.timer = SimpleNamespace(wait=lambda _: (_ for _ in ()).throw(RuntimeError('input interrupted')))
+        with self.assertRaises(RuntimeError):
+            work.reel_click((.8, .8), .02, lambda _: None)
+        self.assertEqual(events[-1][2:], (scrcpy.ACTION_UP, 1))
+
+    def test_reel_variation_never_bypasses_tension_age_or_minimum_interval(self):
+        ctl = TensionController(.84)
+        ctl.load_model({'g': .02, 'L': .12})
+        ctl.reset(.84)
+        ctl.on_frame(1., .82)
+        self.assertFalse(ctl.allow(1.01, interval_scale=.92))
+        self.assertFalse(ctl.allow(1.6, interval_scale=.92))
+        ctl.on_frame(2., .1)
+        ctl.on_click(2.)
+        self.assertFalse(ctl.allow(2.01, interval_scale=.92))
+
+    def test_reel_variation_preserves_control_throughput_and_safety(self):
+        def simulate(dynamic, gain, latency):
+            ctl = TensionController(.84)
+            rhythm = ReelRhythm(random.Random(7))
+            queue, forces = [], []
+            force, blocked_until, next_frame = 0., 0., 0.
+            dt = .003
+            for t in np.arange(0., 20., dt):
+                arrived = [c for c in queue if c <= t]
+                force = max(0., force * (1 - .18 * dt) + gain * len(arrived))
+                queue = [c for c in queue if c > t]
+                if t >= next_frame:
+                    ctl.on_frame(t, force)
+                    next_frame += 1 / 30
+                if t >= blocked_until and ctl.allow(t, rhythm.scale if dynamic else 1.):
+                    ctl.on_click(t)
+                    queue.append(t + latency)
+                    if dynamic:
+                        blocked_until = t + rhythm.hold(ctl.click_gap(t))
+                        rhythm.advance()
+                forces.append(force)
+            return ctl.n_clicks, max(forces), sum(forces[-2000:]) / 2000
+        for gain, latency in [(.02, .12), (.04, .18), (.02, .30)]:
+            plain, dynamic = simulate(False, gain, latency), simulate(True, gain, latency)
+            with self.subTest(gain=gain, latency=latency):
+                self.assertLess(dynamic[1], .95)
+                self.assertLessEqual(abs(dynamic[0] / plain[0] - 1), .05)
+                self.assertLessEqual(abs(dynamic[2] - plain[2]), .03)
 
 
 if __name__ == '__main__':

@@ -9,8 +9,8 @@ import time
 
 from oclock import Event
 
-from control import Direction, MuMuController
-from hook import HookTracker
+from control import Direction, MuMuController, ReelRhythm
+from hook import HookTiming, HookTracker
 from result import ResultDetector
 from tension import AdaptiveCeiling, TensionController
 
@@ -104,7 +104,10 @@ class FishingRunner:
             self.ctl.load_model(adaptive)
         base_lat = float(getattr(client, 'default_hook_latency', self.DEFAULT_HOOK_LATENCY))
         offset_s = float(settings.get('hook_offset_ms', 0)) / 1000.0
-        self.hook_latency = max(0.01, min(0.35, base_lat + offset_s))
+        self.hook_timing = HookTiming(base_lat, settings['region'][1], settings['region'][0],
+                                      adaptive if self.auto else None, offset=offset_s)
+        self.hook_latency = self.hook_timing.latency
+        self._hook_entered = False
 
     def stop(self):
         self.running = False
@@ -205,7 +208,10 @@ class FishingRunner:
         self.work.drag(s['fish'], Direction.UP, self.drag_distance)
         t_cast = time.perf_counter()
         self._phase('wait_bite', '等待咬钩')
-        tracker = HookTracker(latency=self.hook_latency)
+        self.hook_latency = self.hook_timing.latency
+        self.hook_timing.pending = None
+        self._hook_entered = False
+        tracker = HookTracker(latency=self.hook_latency, fallback_delay=self.hook_timing.fallback_delay)
         height = s['region'][1]
         last_version = -1
         last_bait_check = 0.0
@@ -214,6 +220,7 @@ class FishingRunner:
             now = time.perf_counter()
             observation = fish.snapshot()
             if observation['fishing']:
+                self._hook_entered = True
                 return '已进入遛鱼'
             decision = ''
             # 必须先使用新帧修正/取消预约，不能先按旧速度开火。
@@ -222,11 +229,17 @@ class FishingRunner:
                 decision = tracker.feed(observation['time'], observation['pointer'], observation['zones'], height, now=now)
             if not decision:
                 decision = tracker.due(now)
+            if not decision:
+                decision = tracker.protect(now)
             if decision:
                 self._phase('hook', '提竿')
+                self.hook_timing.begin(tracker, time.perf_counter(), decision)
                 self.work.click(s['click'])
                 return {'perfect': '按预测红心位置提竿', 'top': '按预测上绿区位置提竿',
-                        'bottom': '按预测下绿区位置提竿'}[decision] + '（刺鱼效果以游戏显示为准）'
+                        'bottom': '按预测下绿区位置提竿',
+                        'gauge_timer': f'量条已出现但指针未识别，按 {tracker.fallback_delay:.2f}s 保护点提竿',
+                        'gone': '量条消失或连续丢失 5 帧，按最近轨迹或原补点保护提竿',
+                        'late': '量条阶段超过 3.5s，最终保护补点'}[decision] + '（刺鱼效果以游戏显示为准）'
             if now - last_bait_check > 0.4:
                 last_bait_check = now
                 if self.results.bait_empty(self._frame()):
@@ -242,7 +255,10 @@ class FishingRunner:
         """提竿后等进入遛鱼；期间弹出脱钩结算则返回 False"""
         start = time.perf_counter()
         while self.running:
-            if self.fish.start_fish:
+            observation = self.fish.snapshot()
+            self.hook_timing.observe(observation, time.perf_counter())
+            if observation['fishing']:
+                self._hook_entered = True
                 return True
             if self.results.detect(self._frame())[0] is not None:
                 return False
@@ -258,6 +274,7 @@ class FishingRunner:
         self._phase('fight', '遛鱼')
         start = last_swing = time.perf_counter()
         burst_gate = BurstGate()
+        rhythm = ReelRhythm()
         last_version = -1
         ended_since = None
         while self.running:
@@ -275,9 +292,9 @@ class FishingRunner:
                     self.ctl.disturb_t = time.perf_counter()
                     self.log('爆发收线：能量已满，按住收线按钮向上滑动')
                     continue  # 手势后重新读取画面，避免依据手势前的状态接着摆竿或点击。
-                elif self.ctl.allow(t):
-                    work.click(s['click'])
-                    self.ctl.on_click(time.perf_counter())
+                elif self.ctl.allow(t, interval_scale=rhythm.scale):
+                    work.reel_click(s['click'], rhythm.hold(self.ctl.click_gap(t)), self.ctl.on_click)
+                    rhythm.advance()
                 if observation['swing'] and t - last_swing > 1:
                     fish.is_swing = False
                     last_swing = t
@@ -353,12 +370,13 @@ class FishingRunner:
         """汇总本竿数据，按结果调整张力上限，并通知界面保存"""
         stats.update(max_force=round(self.ctl.max_force, 3), clicks=self.ctl.n_clicks, model=self.ctl.model())
         fought = stats['outcome'] in ('caught', 'broke', 'ended', None) and stats.get('duration') is not None
-        messages = []
+        messages = self.hook_timing.on_result(stats['outcome'], self._hook_entered) if self.auto else []
         if self.auto and fought:
             self.tuner.ceiling, why = self.tuner.on_result(stats['outcome'], self.ctl.max_force,
                                                            self.ctl.overshoots)
             messages.append(why)
         self.settings['adaptive'] = {'ceiling': round(self.tuner.ceiling, 3), **self.ctl.model(),
+                                    **self.hook_timing.model(),
                                     'policy_version': AdaptiveCeiling.POLICY_VERSION}
         label = {'caught': '上鱼！', 'broke': '鱼线断了', 'missed': '鱼脱钩了',
                  'ended': '已出现结算框，结果未确认', None: '未确认本竿结果'}[stats['outcome']]

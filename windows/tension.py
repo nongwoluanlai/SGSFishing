@@ -216,7 +216,17 @@ class TensionController:
         pending = self._clicks_in(t_f - (self.L + 0.02), now)
         return max(0.0, x - self.d * x * age) + self.g_hi * pending
 
-    def allow(self, now):
+    def click_gap(self, now):
+        """当前控制目标的基准间隔；轻微节奏变化只应用于这个间隔。"""
+        if not self.calib_done:
+            return self.CALIB_GAP
+        pred = self.predict(now)
+        err = max(0.0, self.ceiling - pred)
+        hold_rate = (self.d * self.ceiling) / max(self.g, 0.005)
+        rate = 65.0 * err + hold_rate
+        return max(self.min_interval, min(0.15, 1.0 / max(rate, 2.0)))
+
+    def allow(self, now, interval_scale=1.0):
         """现在是否可以点击一次"""
         if not self.frames:
             return False
@@ -232,10 +242,7 @@ class TensionController:
         if pred + self.g_hi > self.ceiling:
             return False
         # 比例 + 前馈保持速率：低于上限时快点拉升，接近上限时平滑稳住
-        err = max(0.0, self.ceiling - pred)
-        hold_rate = (self.d * self.ceiling) / max(self.g, 0.005)
-        rate = 65.0 * err + hold_rate
-        gap = max(self.min_interval, min(0.15, 1.0 / max(rate, 2.0)))
+        gap = max(self.min_interval, self.click_gap(now) * min(1.08, max(.92, interval_scale)))
         if now - self.last_click < gap:
             return False
         return True

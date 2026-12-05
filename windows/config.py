@@ -4,6 +4,7 @@
 FIELDS 是界面设置表单的唯一数据源：(分组, 键, 标题, 默认值, 最小值, 最大值, 步长, 说明)。
 """
 import copy
+import math
 import os
 
 import yaml
@@ -29,11 +30,11 @@ FIELDS = [
     ('tension', 'burst_force', '高张力参考线', 0.80, 0.0, 1.0, 0.01,
      '仪表盘上的张力参考位置，不限制爆发；爆发能量满后自动按住收线按钮上滑'),
     ('tension', 'auto_tune', '自动调参', True, None, None, None,
-     '按每竿结果自动微调张力上限，并把学到的延迟、增益保存到配置文件'),
+     '按每竿结果微调张力上限，并学习提竿停针延迟和保护时点；学到的参数保存到配置文件'),
     ('timing', 'hook_offset_ms', '提竿微调 (毫秒)', 0, -120, 120, 5,
      '默认 0 自动按采集方式匹配；感觉提竿偏早填负值（如 -20），偏晚填正值（如 +20）'),
     ('timing', 'delay_s', '提竿备用延时 (秒)', 6, 1, 15, 0.1,
-     '没识别到提竿量条时，抛竿后等待这么多秒再提竿（正常情况下用不到）'),
+     '完全没识别到量条时的最终保护，实际至少等待 12 秒；量条内另保留 0.60 秒、丢失 5 帧和 3.5 秒保护'),
     ('timing', 'esc_ms', 'ESC 检测间隔 (秒)', 0.05, 0.01, 1.0, 0.01,
      '每隔多久检测一次 ESC，0.05 即每秒 20 次，运行中按 ESC 立即停止'),
     ('timing', 'fish_wait', '两竿间隔 (秒)', 2, 0.5, 10, 0.1, '钓完一竿到开始下一竿之间的等待'),
@@ -147,7 +148,19 @@ def sanitize(settings):
     for key, value in (settings or {}).items():
         if key == 'adaptive':
             if isinstance(value, dict):
-                adaptive = {k: float(v) for k, v in value.items() if k in ('ceiling', 'g', 'd', 'L', 'L_mean', 'policy_version')}
+                allowed = ('ceiling', 'g', 'd', 'L', 'L_mean', 'policy_version', 'hook_version',
+                           'hook_base', 'hook_offset', 'hook_height', 'hook_width', 'hook_bias',
+                           'hook_timer', 'hook_timer_target', 'hook_n_latency', 'hook_n_timer')
+                adaptive = {}
+                for k, v in value.items():
+                    if k not in allowed:
+                        continue
+                    try:
+                        number = float(v)
+                        if math.isfinite(number):
+                            adaptive[k] = number
+                    except (TypeError, ValueError, OverflowError):
+                        continue
             continue
         if key not in FIELD_TYPES:
             continue
