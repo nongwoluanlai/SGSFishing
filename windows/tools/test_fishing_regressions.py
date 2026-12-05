@@ -367,16 +367,19 @@ class FishingRegressions(unittest.TestCase):
             self.assertEqual(tracker.protect(t), '')
         self.assertEqual(tracker.protect(center_at), 'gone')
         self.assertAlmostEqual(150 + 240 * (center_at + .04), 225.)
-        # 画面停更仍不点击；原最终长超时由 runner 独立保留。
+        # 画面停更不按过期轨迹点击；最终备用延时由 runner 独立保留。
         tracker = HookTracker(.04)
         tracker.feed(1., None, zones, 448)
         self.assertEqual(tracker.protect(2.), '')
 
     def test_runner_retains_gauge_and_final_blind_timeouts(self):
-        for mode, expected, elapsed in [('gauge', '0.60s', .60), ('blind', '备用延时', 12.),
-                                        ('static', '3.5s', 3.5)]:
-            with self.subTest(mode=mode):
-                runner = self.runner()
+        self.assertEqual(config.default_settings()['delay_s'], 6)
+        cases = [('gauge', None, '0.60s', .60), ('static', None, '3.5s', 3.5),
+                 ('blind', None, '备用延时 6s', 6.),
+                 *[('blind', delay, f'备用延时 {delay:g}s', delay) for delay in (1., 2.4, 8.5, 15.)]]
+        for mode, delay, expected, elapsed in cases:
+            with self.subTest(mode=mode, delay=delay):
+                runner = self.runner(**({'delay_s': delay} if delay is not None else {}))
                 clock, clicks = [10.], []
                 def observation():
                     return dict(version=round(clock[0] * 100), time=clock[0], fishing=False,

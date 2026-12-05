@@ -215,7 +215,7 @@ class FishingRunner:
         height = s['region'][1]
         last_version = -1
         last_bait_check = 0.0
-        timeout = max(float(s['delay_s']), 12.0)
+        timeout = float(s['delay_s'])  # 最终保护直接采用界面设置，不能用隐藏下限覆盖。
         while self.running:
             now = time.perf_counter()
             observation = fish.snapshot()
@@ -245,9 +245,9 @@ class FishingRunner:
                 if self.results.bait_empty(self._frame()):
                     self.log('当前使用的鱼饵数量不足')
                     return 'no_bait'
-            if now - t_cast > timeout:
+            if now - t_cast >= timeout:
                 self.work.click(s['click'])
-                return '没识别到量条，按备用延时提竿'
+                return f'未完成视觉提竿，按设置的备用延时 {timeout:g}s 保护提竿'
             self.timer.wait(0.002)
         return 'stopped'
 
