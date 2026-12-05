@@ -209,10 +209,12 @@ def test_hook_gauge():
     out = [tracker.feed(i / 30.0, 100 + 8 * i, [(190, 212), (238, 260)], 448) for i in range(0, 20)]
     check('HookTracker 起始段不触发', all(o == '' for o in out[:5]))
 
-    # 低帧率（10fps，每帧间隔 100ms）下仅靠 2 帧速度即可定时预约精准命中红心
+    # 低帧率下持续观测，只预约最新帧后 200ms 内的有效窗口。
     t_low = HookTracker(latency=0.04)
     d1 = t_low.feed(0.0, 110.0, [(190, 212), (238, 260)], 448)
     d2 = t_low.feed(0.1, 134.0, [(190, 212), (238, 260)], 448)  # 240 px/s
+    t_low.feed(0.2, 158.0, [(190, 212), (238, 260)], 448)
+    t_low.feed(0.3, 182.0, [(190, 212), (238, 260)], 448)
     fire_at = t_low.fire_at
     land_low = (134.0 + 240.0 * (fire_at - 0.1 + 0.04)) if fire_at is not None else -1
     check('HookTracker 10fps 低帧率 2 帧定时预约命中红心',
@@ -228,6 +230,58 @@ def test_hook_gauge():
     check('MuMu 实例匹配：精确端口与默认端口回退',
           _choose_mumu_index(insts, 16416) == 1 and _choose_mumu_index(insts, 7555) == 1
           and _choose_mumu_index(insts, 5555) is None)
+
+
+def test_mumu_discovery():
+    """隔离本机安装，回归新版目录、旧版目录及进程查询返回部分结果的情况。"""
+    import subprocess
+    from unittest.mock import patch
+    import backends
+
+    root = os.path.normpath(r'Q:\测试目录\MuMu')
+    main = os.path.join(root, 'nx_main', 'MuMuNxMain.exe')
+    device = os.path.join(root, 'nx_device', '12.0', 'shell', 'MuMuNxDevice.exe')
+    device_dll = os.path.join(root, 'nx_device', '12.0', 'shell', 'sdk', 'external_renderer_ipc.dll')
+    layout = [main, device, device_dll, os.path.join(root, 'nx_main', 'MuMuManager.exe')]
+    device15 = os.path.join(root, 'nx_device', '15.0', 'shell', 'MuMuNxDevice.exe')
+    dll15 = os.path.join(root, 'nx_device', '15.0', 'shell', 'sdk', 'external_renderer_ipc.dll')
+    layout15 = [device15, dll15, os.path.join(root, 'nx_main', 'MuMuManager.exe')]
+    common = os.path.normpath(r'C:\Program Files\Netease\MuMu')
+    common_layout = [os.path.join(common, 'nx_main', 'sdk', 'external_renderer_ipc.dll'),
+                     os.path.join(common, 'nx_main', 'MuMuManager.exe')]
+    legacy = [os.path.join(root, 'shell', 'sdk', 'external_renderer_ipc.dll'),
+              os.path.join(root, 'shell', 'MuMuManager.exe')]
+    cases = [
+        ('非零退出码仍使用有效进程路径', layout, main, [], 1, [root]),
+        ('设备子目录向上定位管理器', layout, device, [], 0, [root]),
+        ('仅 Android 15 设备 SDK 的安装目录', layout15, device15, [], 0, [root]),
+        ('Android 15 无进程时读取安装注册表', layout15, '', [root], 0, [root]),
+        ('中文路径、UTF-8 BOM 与重复进程去重', layout, '\ufeff' + device + '\r\n' + main,
+         [root], 0, [root]),
+        ('无进程时读取自定义安装注册表', layout, '', [root], 0, [root]),
+        ('进程查询超时后仍读取注册表', layout, '', [root], 'timeout', [root]),
+        ('新版默认 MuMu 安装路径', common_layout, '', [], 0, [common]),
+        ('兼容旧版 shell 目录', legacy, '', [root], 0, [root]),
+        ('仅有设备 SDK 不误认成安装根目录', [device, device_dll], device, [], 0, []),
+    ]
+    for name, files, output, registry, exit_code, expected in cases:
+        existing = {os.path.normcase(os.path.normpath(p)) for p in files}
+        result = subprocess.CompletedProcess([], exit_code, output.encode('utf-8'), b'')
+        failure = subprocess.TimeoutExpired('powershell', 3) if exit_code == 'timeout' else None
+        with patch('backends.subprocess.run', return_value=result, side_effect=failure), \
+                patch('backends._mumu_registry_paths', return_value=registry), \
+                patch('backends.os.path.isfile',
+                      side_effect=lambda p: os.path.normcase(os.path.normpath(p)) in existing):
+            roots = backends._find_mumu_roots()
+        check('MuMu 目录发现：' + name, roots == expected, str(roots))
+
+    mixed = [
+        {'index': '0', 'android_version': '15.0', 'adb_port': 16384, 'is_android_started': True},
+        {'index': '1', 'android_version': '12.0', 'adb_port': 16416, 'is_android_started': True},
+    ]
+    for port, expected in ((16384, 0), (16416, 1), (7555, None)):
+        actual = backends._choose_mumu_index(mixed, port)
+        check(f'MuMu 12/15 混合多开：端口 {port}', actual == expected, str(actual))
 
 
 # ---------------------------------------------------------------- 遛鱼画面识别
@@ -386,12 +440,12 @@ def test_adaptive_ceiling():
     from tension import AdaptiveCeiling
     a = AdaptiveCeiling(0.85)
     check('自适应上限初值', abs(a.ceiling - 0.84) < 1e-9, f'{a.ceiling:.2f}')
-    c, _ = a.on_result(True, 0.82, 0)
+    c, _ = a.on_result('caught', 0.82, 0)
     check('上鱼顺利 → 上限上调至设定值', abs(c - 0.85) < 1e-9, f'{c:.2f}')
-    c, _ = a.on_result(False, 0.97, 2)
+    c, _ = a.on_result('broke', 0.97, 2)
     check('断线 → 上限 -0.07', abs(c - 0.78) < 1e-9, f'{c:.2f}')
     for _ in range(10):
-        c, _ = a.on_result(True, 0.70, 0)
+        c, _ = a.on_result('caught', 0.70, 0)
     check('连续上鱼也封顶在设定值', abs(c - 0.85) < 1e-9, f'{c:.2f}')
     b = AdaptiveCeiling(0.95)
     check('设定值高于 0.88 时按 0.88 封顶', abs(b.nominal - 0.88) < 1e-9, f'{b.nominal:.2f}')
@@ -453,6 +507,7 @@ def _http(method, path, token, body=None):
 def test_ui_api():
     import config
     import ui
+    from manual import APP_DATE
     global PORT
     app = ui.FishingApp()
     PORT = app.serve()
@@ -482,7 +537,7 @@ def test_ui_api():
         check('接口：关闭自动调参后上限等于设定值', json.loads(body)['ceiling'] == 0.8)
         code, body, _ = _http('POST', '/api/settings/load', token)
         check('接口：读取不存在的配置文件返回失败', code == 200 and json.loads(body)['ok'] is False)
-        config.write(dict(app.settings, adaptive={'ceiling': 0.7, 'g': 0.02, 'd': 0.1, 'L': 0.2, 'L_mean': 0.18}),
+        config.write(dict(app.settings, adaptive={'ceiling': 0.7, 'g': 0.02, 'd': 0.1, 'L': 0.2, 'L_mean': 0.18, 'policy_version': 2}),
                     config.config_path())
         code, body, _ = _http('POST', '/api/settings/load', token)
         check('接口：读取配置文件', json.loads(body)['ok'] and json.loads(body)['settings']['port'] == 16384)
@@ -499,7 +554,7 @@ def test_ui_api():
         check('接口：恢复默认', json.loads(body)['settings'] == config.default_settings())
         code, body, _ = _http('GET', '/api/manual', token)
         m = json.loads(body)
-        check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == '2026-11-29')
+        check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == APP_DATE)
         check('接口：标题包含乱来版标识', '乱来版' in ui.APP_NAME)
         code, body, _ = _http('GET', '/api/gate', token)
         g = json.loads(body)
@@ -568,6 +623,7 @@ def main():
     test_coordinate()
     test_control_encoding()
     test_hook_gauge()
+    test_mumu_discovery()
     test_fish_vision()
     test_result()
     test_tension_controller()
