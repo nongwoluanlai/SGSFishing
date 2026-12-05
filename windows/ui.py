@@ -51,6 +51,7 @@ def _gate_path():
 
 
 FINISH_MESSAGES = {
+    'bait_exhausted': ('finished', '所有鱼饵已用完，已自动停止'),
     'no_bait': ('finished', '鱼饵不足：请在游戏弹出的鱼饵列表里选好鱼饵后再开始'),
     'no_fish': ('finished', '钓鱼已完成（连续两竿没有鱼上钩）'),
     'no_fish_converted': ('finished', '钓鱼已完成，竹筹已兑换'),

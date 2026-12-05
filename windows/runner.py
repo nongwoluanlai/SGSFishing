@@ -108,6 +108,7 @@ class FishingRunner:
                                       adaptive if self.auto else None, offset=offset_s)
         self.hook_latency = self.hook_timing.latency
         self._hook_entered = False
+        self._bait_exhausted = False
 
     def stop(self):
         self.running = False
@@ -120,9 +121,17 @@ class FishingRunner:
         with self.fish.image_lock:
             return self.fish.image
 
+    def _check_bait_exhausted(self, frame):
+        if not self.results.bait_exhausted(frame):
+            return False
+        if not self._bait_exhausted:
+            self.log('所有鱼饵已用完，自动停止钓鱼')
+        self._bait_exhausted = True
+        return True
+
     # ---------- 流程 ----------
     def run(self):
-        """主循环。返回结束原因：'stopped' / 'max_casts' / 'no_fish' / 'no_bait'"""
+        """主循环。返回结束原因：'stopped' / 'max_casts' / 'no_fish' / 'no_bait' / 'bait_exhausted'"""
         s, fish = self.settings, self.fish
         casts, fish_count, no_fish_rounds = 0, 0, 0
         while self.running:
@@ -151,11 +160,13 @@ class FishingRunner:
                     self.timer.wait(1.5)
                     how = self._cast_and_hook()
                 else:
+                    if self._bait_exhausted and self.running:
+                        return 'bait_exhausted'
                     break
             if not self.running:
                 return 'stopped'
-            if how == 'no_bait':
-                return 'no_bait'
+            if how in ('no_bait', 'bait_exhausted'):
+                return how
             if how == 'stopped' or not self.running:
                 return 'stopped'
 
@@ -163,10 +174,14 @@ class FishingRunner:
             started = self._wait_fight_start()
             if not self.running:
                 return 'stopped'
+            if self._bait_exhausted:
+                return 'bait_exhausted'
             if not started:
                 outcome = self._wait_result(timeout=1.5)
                 if not self.running:
                     return 'stopped'
+                if self._bait_exhausted:
+                    return 'bait_exhausted'
                 if outcome in ('caught', 'broke', 'missed'):
                     no_fish_rounds = 0
                     self._finish_cast({'outcome': outcome})
@@ -185,6 +200,8 @@ class FishingRunner:
                 return 'stopped'
             self._kill_sequence()
             outcome = self._wait_result()
+            if self._bait_exhausted:
+                return 'bait_exhausted' if self.running else 'stopped'
             if outcome == 'caught':
                 fish_count += 1
                 no_fish_rounds = 0
@@ -218,6 +235,8 @@ class FishingRunner:
                 version, captured, frame = self.fish.frame_version, self.fish.capture_time, self.fish.image
             if version != last_version and frame is not None and 0 <= now - captured <= .45:
                 last_version = version
+                if self._check_bait_exhausted(frame):
+                    return False
                 dialog = self.results.bait_dialog(frame)
                 if clicked_at is not None and captured > clicked_at and not dialog:
                     if closed_since is None:
@@ -245,7 +264,10 @@ class FishingRunner:
         s, fish = self.settings, self.fish
         if not self.running:
             return 'stopped'
-        if self.results.bait_dialog(self._frame()):
+        frame = self._frame()
+        if self._check_bait_exhausted(frame):
+            return 'bait_exhausted'
+        if self.results.bait_dialog(frame):
             self.log('检测到鱼饵选择列表，需要先使用可用鱼饵')
             return 'no_bait'
         self._phase('cast', '抛竿')
@@ -286,7 +308,10 @@ class FishingRunner:
                         'late': '量条阶段超过 3.5s，最终保护补点'}[decision] + '（刺鱼效果以游戏显示为准）'
             if now - last_bait_check > 0.4:
                 last_bait_check = now
-                if self.results.bait_dialog(self._frame()):
+                frame = self._frame()
+                if self._check_bait_exhausted(frame):
+                    return 'bait_exhausted'
+                if self.results.bait_dialog(frame):
                     self.log('检测到鱼饵不足提示或鱼饵选择列表')
                     return 'no_bait'
             if now - t_cast >= timeout:
@@ -304,7 +329,10 @@ class FishingRunner:
             if observation['fishing']:
                 self._hook_entered = True
                 return True
-            if self.results.detect(self._frame())[0] is not None:
+            frame = self._frame()
+            if self._check_bait_exhausted(frame):
+                return False
+            if self.results.detect(frame)[0] is not None:
                 return False
             if time.perf_counter() - start > timeout:
                 return False
@@ -395,6 +423,8 @@ class FishingRunner:
                 version, frame = self.fish.frame_version, self.fish.image
             if version != last_version:
                 last_version = version
+                if self._check_bait_exhausted(frame):
+                    return None
                 outcome, _ = self.results.detect(frame)
                 saw_panel = saw_panel or outcome is not None
                 if outcome in ('caught', 'broke', 'missed'):

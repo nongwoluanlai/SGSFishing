@@ -19,6 +19,7 @@ TEMPLATES = {
     'missed': 'result_missed.png',   # 「鱼脱钩了！」
     'bait_empty': 'bait_empty.png',  # 「当前使用的鱼饵数量不足…」
     'bait_use': 'bait_use.png',      # 鱼饵弹窗里的「使用」按钮
+    'bait_exhausted': 'bait_exhausted.png',  # 「暂无鱼饵，可前往集市购买！」
 }
 
 
@@ -28,6 +29,7 @@ class ResultDetector:
     # 实机文字经缩放后的相关度约 0.64~0.72；失败标题样本低于 0.43。
     PRICE_THRESHOLD = 0.62
     BAIT_THRESHOLD = 0.70
+    EXHAUSTED_THRESHOLD = 0.80
 
     def __init__(self, width, height):
         self.templates = {}
@@ -81,11 +83,18 @@ class ResultDetector:
             return False
         return self._match(frame, 'bait_empty')[0] >= self.BAIT_THRESHOLD
 
+    def bait_exhausted(self, frame):
+        """所有鱼饵耗尽的独立页面；明确区别于仍能换用其它鱼饵的不足提示。"""
+        frame, _ = self._normalize(frame)
+        return frame is not None and self._match(frame, 'bait_exhausted')[0] >= self.EXHAUSTED_THRESHOLD
+
     def bait_dialog(self, frame):
         """需要选饵的列表；不足提示文字可能已消失，仍可用按钮及其浅色条目背景确认。"""
         normalized, scale = self._normalize(frame)
         if normalized is None:
             return False
+        if self._match(normalized, 'bait_exhausted')[0] >= self.EXHAUSTED_THRESHOLD:
+            return True  # 空库存页也是弹窗，不能点外部按钮把它关掉或误记为换饵成功。
         if self._match(normalized, 'bait_empty')[0] >= self.BAIT_THRESHOLD:
             return True  # 保留原不足文字识别，包含列表暂时没有可用鱼饵的情况。
         th, tw = self.templates['bait_use'].shape[:2]

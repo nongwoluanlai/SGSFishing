@@ -3,6 +3,7 @@
 result_crab/burst_full 来自 MuMu Android 12 原生录帧；result_wide/hook_motion
 来自用户提供的参考视频（宽屏结算画面、逐帧指针观测），用于复现旧代码的误判。
 bait_list 来自 MuMu 原生录帧，复现缺少不足提示文字的鱼饵列表（顶部广播已遮挡）。
+bait_exhausted 来自同一 MuMu 实例的全部鱼饵耗尽页面（顶部广播已遮挡）。
 """
 import json
 import os
@@ -29,7 +30,7 @@ from hook import HookTiming, HookTracker
 from result import ResultDetector
 from runner import BurstGate, FishingRunner
 from tension import AdaptiveCeiling, TensionController
-from ui import FishingApp
+from ui import FishingApp, Session
 
 
 def sample(name):
@@ -244,7 +245,7 @@ class FishingRegressions(unittest.TestCase):
         frames = ['ended', 'ended', 'caught', 'caught', 'caught']
         fish = SimpleNamespace(image_lock=threading.Lock(), frame_version=0, image=frames[0])
         runner.fish = fish
-        runner.results = SimpleNamespace(detect=lambda frame: (frame, (1, 1)))
+        runner.results = SimpleNamespace(detect=lambda frame: (frame, (1, 1)), bait_exhausted=lambda _: False)
         def advance(delay):
             clock[0] += delay
             fish.frame_version += 1
@@ -258,7 +259,7 @@ class FishingRegressions(unittest.TestCase):
         runner = self.runner()
         clock = [0.]
         runner.fish = SimpleNamespace(image_lock=threading.Lock(), frame_version=1, image='caught')
-        runner.results = SimpleNamespace(detect=lambda frame: (frame, (1, 1)))
+        runner.results = SimpleNamespace(detect=lambda frame: (frame, (1, 1)), bait_exhausted=lambda _: False)
         runner.timer = SimpleNamespace(wait=lambda delay: clock.__setitem__(0, clock[0] + delay))
         with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
             self.assertEqual(runner._wait_result(timeout=.2), 'ended')
@@ -387,7 +388,7 @@ class FishingRegressions(unittest.TestCase):
                                 pointer=100. if mode == 'static' else None,
                                 zones=[] if mode == 'blind' else [(190, 212), (238, 260)])
                 runner.fish = SimpleNamespace(snapshot=observation, image_lock=threading.Lock(), image=None)
-                runner.results = SimpleNamespace(bait_dialog=lambda _: False)
+                runner.results = SimpleNamespace(bait_dialog=lambda _: False, bait_exhausted=lambda _: False)
                 runner.work = SimpleNamespace(drag=lambda *args: None,
                                               click=lambda _: clicks.append(clock[0]))
                 runner.timer = SimpleNamespace(wait=lambda _: clock.__setitem__(0, clock[0] + .02))
@@ -543,7 +544,7 @@ class FishingRegressions(unittest.TestCase):
             return dict(version=version[0], time=clock[0], pointer=landing,
                         zones=[(190, 212), (238, 260)], fishing=version[0] > 5)
         runner.fish = SimpleNamespace(snapshot=observation, image_lock=threading.Lock(), image=None)
-        runner.results = SimpleNamespace(detect=lambda _: (None, None))
+        runner.results = SimpleNamespace(detect=lambda _: (None, None), bait_exhausted=lambda _: False)
         runner.timer = SimpleNamespace(wait=lambda delay: clock.__setitem__(0, clock[0] + delay))
         with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
             self.assertTrue(runner._wait_fight_start())
@@ -658,9 +659,10 @@ class FishingRegressions(unittest.TestCase):
         clock, clicks, messages = [10.], [], []
         runner.log = messages.append
         fish = SimpleNamespace(image_lock=threading.Lock(), frame_version=1, capture_time=10.,
-                               image='loading' if mode == 'delayed' else 'list')
+                               image='exhausted' if mode == 'exhausted' else 'loading' if mode == 'delayed' else 'list')
         runner.fish = fish
-        runner.results = SimpleNamespace(bait_dialog=lambda f: f in ('loading', 'list'),
+        runner.results = SimpleNamespace(bait_dialog=lambda f: f in ('loading', 'list', 'exhausted'),
+                                         bait_exhausted=lambda f: f == 'exhausted',
                                          bait_use_buttons=lambda f: [(492, 118)] if f == 'list' else [],
                                          detect=lambda f: (None, None))
         def click(x, y, hold=0.):
@@ -680,7 +682,8 @@ class FishingRegressions(unittest.TestCase):
                 required = 2 if mode == 'retry' else 1
                 closed = (mode not in ('ignored', 'no_buttons') and len(clicks) >= required
                           and clock[0] - clicks[-1][0] >= .10)
-                fish.image = 'pond' if closed else ('loading' if mode == 'no_buttons' else 'list')
+                fish.image = ('exhausted' if closed and mode == 'exhaust_after_click' else
+                              'pond' if closed else 'loading' if mode == 'no_buttons' else 'list')
         runner.timer = SimpleNamespace(wait=advance)
         return runner, clock, clicks, messages
 
@@ -746,6 +749,102 @@ class FishingRegressions(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             work.click_pixel(492, 118, hold=.05)
         self.assertEqual(events, [(492, 118, scrcpy.ACTION_DOWN, 1), (492, 118, scrcpy.ACTION_UP, 1)])
+
+    def test_all_bait_exhausted_image_and_partial_inventory_negatives(self):
+        frame = sample('bait_exhausted.jpg')
+        for width, height in [(800, 450), (1600, 900), (2560, 1440)]:
+            image = cv2.resize(frame, (width, height))
+            detector = ResultDetector(width, height)
+            with self.subTest(size=(width, height)):
+                self.assertTrue(detector.bait_exhausted(image))
+                self.assertTrue(detector.bait_dialog(image))
+                self.assertEqual(detector.bait_use_buttons(image), [])
+                dark = np.clip(image.astype(np.float32) * .8, 0, 255).astype(np.uint8)
+                self.assertTrue(detector.bait_exhausted(dark))
+        detector = ResultDetector(800, 450)
+        wide = cv2.copyMakeBorder(frame, 0, 0, 100, 100, cv2.BORDER_CONSTANT)
+        self.assertTrue(detector.bait_exhausted(wide))
+        for name in ('bait_list.jpg', 'bait_empty.jpg', 'pond.jpg', 'pond_no_bait.jpg',
+                     'result_crab.jpg', 'result_broke.jpg', 'result_missed.jpg', 'fight_mid.jpg', 'hook_gauge.jpg'):
+            self.assertFalse(detector.bait_exhausted(sample(name)), name)
+        self.assertFalse(detector.bait_exhausted(None))
+
+    def test_all_bait_exhausted_stops_before_any_input_and_finishes_session(self):
+        for auto in (True, False):
+            runner = self.runner(auto_switch_bait=auto)
+            runner.fish = SimpleNamespace(image_lock=threading.Lock(), image=sample('bait_exhausted.jpg'))
+            runner.work = Mock()
+            runner._finish_cast = Mock()
+            runner._switch_bait = Mock()
+            self.assertEqual(runner.run(), 'bait_exhausted')
+            self.assertEqual(runner.work.mock_calls, [])
+            runner._finish_cast.assert_not_called()
+            runner._switch_bait.assert_not_called()
+            app = FishingApp()
+            app.set_status('running', '')
+            session = Session(app, runner.settings, 'fishing')
+            session.reason = 'bait_exhausted'
+            session.fish = SimpleNamespace(stop=Mock())
+            session.cap = SimpleNamespace(quit=Mock())
+            session._teardown()
+            self.assertEqual(app.status, 'finished')
+            self.assertIn('所有鱼饵已用完', app.message)
+            session.fish.stop.assert_called_once()
+            session.cap.quit.assert_called_once()
+
+    def test_all_bait_exhausted_appearing_after_cast_skips_hook_timeout(self):
+        runner = self.runner()
+        fish = SimpleNamespace(image_lock=threading.Lock(), image=sample('pond.jpg'),
+                               snapshot=lambda: dict(version=1, time=10., fishing=False, pointer=None, zones=[]))
+        runner.fish = fish
+        runner.work = Mock()
+        runner.work.drag.side_effect = lambda *args: setattr(fish, 'image', sample('bait_exhausted.jpg'))
+        with patch('runner.time.perf_counter', return_value=10.):
+            self.assertEqual(runner._cast_and_hook(), 'bait_exhausted')
+        runner.work.drag.assert_called_once()
+        runner.work.click.assert_not_called()
+        runner.work.click_pixel.assert_not_called()
+
+    def test_all_bait_exhausted_during_selection_is_not_switch_success(self):
+        for mode, attempts in [('exhausted', 0), ('exhaust_after_click', 1)]:
+            runner, clock, clicks, messages = self.bait_runner(mode)
+            runner._cast_and_hook = Mock(return_value='no_bait')
+            runner._finish_cast = Mock()
+            with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+                self.assertEqual(runner.run(), 'bait_exhausted')
+            self.assertEqual(len(clicks), attempts)
+            self.assertEqual(runner._cast_and_hook.call_count, 1)
+            runner._finish_cast.assert_not_called()
+            self.assertFalse(any('换饵已确认' in msg for msg in messages))
+            self.assertTrue(any('所有鱼饵已用完' in msg for msg in messages))
+
+    def test_all_bait_exhausted_in_late_transition_is_not_a_failed_cast(self):
+        for phase in ('wait_fight', 'wait_result'):
+            runner = self.runner()
+            runner.fish = SimpleNamespace(image_lock=threading.Lock(), image=sample('bait_exhausted.jpg'),
+                                           frame_version=1, snapshot=lambda: dict(version=1, time=time.perf_counter(),
+                                                                                 pointer=None, zones=[], fishing=False))
+            runner.work = Mock()
+            runner._cast_and_hook = Mock(return_value='test_hook')
+            runner._fight = Mock(return_value=1.)
+            runner._kill_sequence = Mock()
+            runner._finish_cast = Mock()
+            if phase == 'wait_result':
+                runner._wait_fight_start = Mock(return_value=True)
+            self.assertEqual(runner.run(), 'bait_exhausted')
+            runner._finish_cast.assert_not_called()
+            self.assertEqual(runner.work.mock_calls, [])
+
+    def test_legacy_two_unknown_casts_still_stop_without_empty_inventory_evidence(self):
+        runner = self.runner()
+        runner._start_round = Mock()
+        runner._cast_and_hook = Mock(return_value='test_hook')
+        runner._wait_fight_start = Mock(return_value=False)
+        runner._wait_result = Mock(return_value=None)
+        runner._finish_cast = Mock()
+        runner.timer = SimpleNamespace(wait=lambda _: None)
+        self.assertEqual(runner.run(), 'no_fish')
+        self.assertEqual(runner._cast_and_hook.call_count, 2)
 
 
 if __name__ == '__main__':
