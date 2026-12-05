@@ -2,6 +2,7 @@
 
 result_crab/burst_full 来自 MuMu Android 12 原生录帧；result_wide/hook_motion
 来自用户提供的参考视频（宽屏结算画面、逐帧指针观测），用于复现旧代码的误判。
+bait_list 来自 MuMu 原生录帧，复现缺少不足提示文字的鱼饵列表（顶部广播已遮挡）。
 """
 import json
 import os
@@ -13,7 +14,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -386,7 +387,7 @@ class FishingRegressions(unittest.TestCase):
                                 pointer=100. if mode == 'static' else None,
                                 zones=[] if mode == 'blind' else [(190, 212), (238, 260)])
                 runner.fish = SimpleNamespace(snapshot=observation, image_lock=threading.Lock(), image=None)
-                runner.results = SimpleNamespace(bait_empty=lambda _: False)
+                runner.results = SimpleNamespace(bait_dialog=lambda _: False)
                 runner.work = SimpleNamespace(drag=lambda *args: None,
                                               click=lambda _: clicks.append(clock[0]))
                 runner.timer = SimpleNamespace(wait=lambda _: clock.__setitem__(0, clock[0] + .02))
@@ -619,6 +620,132 @@ class FishingRegressions(unittest.TestCase):
                 self.assertLess(dynamic[1], .95)
                 self.assertLessEqual(abs(dynamic[0] / plain[0] - 1), .05)
                 self.assertLessEqual(abs(dynamic[2] - plain[2]), .03)
+
+    def test_bait_list_without_shortage_text_at_native_resolutions(self):
+        frame = sample('bait_list.jpg')
+        for width, height in [(800, 450), (1600, 900), (2560, 1440)]:
+            image = cv2.resize(frame, (width, height))
+            detector = ResultDetector(width, height)
+            with self.subTest(size=(width, height)):
+                self.assertFalse(detector.bait_empty(image))
+                self.assertTrue(detector.bait_dialog(image))
+                buttons = detector.bait_use_buttons(image)
+                self.assertEqual(len(buttons), 3)
+                self.assertAlmostEqual(buttons[0][0] / width, 492 / 800, delta=.006)
+                self.assertAlmostEqual(buttons[0][1] / height, 118 / 450, delta=.006)
+        # 只剩一个可用鱼饵时也应识别，不依赖固定条目数量。
+        frame[170:235, 440:540] = 0
+        frame[255:325, 440:540] = 0
+        self.assertEqual(len(ResultDetector(800, 450).bait_use_buttons(frame)), 1)
+        self.assertTrue(ResultDetector(800, 450).bait_dialog(frame))
+
+    def test_bait_original_shortage_text_and_dialog_negatives(self):
+        detector = ResultDetector(800, 448)
+        self.assertTrue(detector.bait_dialog(sample('bait_empty.jpg')))
+        text_only = sample('bait_empty.jpg')
+        text_only[90:320, 440:540] = 0
+        self.assertTrue(detector.bait_empty(text_only))
+        self.assertTrue(detector.bait_dialog(text_only))
+        for name in ('pond.jpg', 'pond_no_bait.jpg', 'result_crab.jpg', 'fight_mid.jpg', 'hook_gauge.jpg'):
+            self.assertFalse(detector.bait_dialog(sample(name)), name)
+        unrelated = np.zeros((448, 800, 3), np.uint8)
+        tpl = detector.templates['bait_use']
+        unrelated[100:100 + tpl.shape[0], 450:450 + tpl.shape[1]] = tpl
+        self.assertFalse(detector.bait_dialog(unrelated))
+
+    def bait_runner(self, mode):
+        runner = self.runner()
+        clock, clicks, messages = [10.], [], []
+        runner.log = messages.append
+        fish = SimpleNamespace(image_lock=threading.Lock(), frame_version=1, capture_time=10.,
+                               image='loading' if mode == 'delayed' else 'list')
+        runner.fish = fish
+        runner.results = SimpleNamespace(bait_dialog=lambda f: f in ('loading', 'list'),
+                                         bait_use_buttons=lambda f: [(492, 118)] if f == 'list' else [],
+                                         detect=lambda f: (None, None))
+        def click(x, y, hold=0.):
+            clicks.append((clock[0], x, y, hold))
+        runner.work = SimpleNamespace(click_pixel=click)
+        def advance(delay):
+            clock[0] += delay
+            if mode == 'stop':
+                runner.stop()
+            if mode == 'frozen':
+                return
+            fish.frame_version += 1
+            fish.capture_time = clock[0]
+            if mode == 'delayed' and clock[0] < 10.35:
+                fish.image = 'loading'
+            else:
+                required = 2 if mode == 'retry' else 1
+                closed = (mode not in ('ignored', 'no_buttons') and len(clicks) >= required
+                          and clock[0] - clicks[-1][0] >= .10)
+                fish.image = 'pond' if closed else ('loading' if mode == 'no_buttons' else 'list')
+        runner.timer = SimpleNamespace(wait=advance)
+        return runner, clock, clicks, messages
+
+    def test_bait_waits_for_buttons_retries_and_confirms_new_frames(self):
+        for mode, count in [('delayed', 1), ('retry', 2)]:
+            with self.subTest(mode=mode):
+                runner, clock, clicks, messages = self.bait_runner(mode)
+                with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+                    self.assertTrue(runner._switch_bait())
+                self.assertEqual(len(clicks), count)
+                self.assertTrue(all(c[1:] == (492, 118, .05) for c in clicks))
+                self.assertGreaterEqual(clock[0] - clicks[-1][0], .25)
+                self.assertTrue(any('换饵已确认' in m for m in messages))
+
+    def test_bait_failure_stop_and_frozen_frames_do_not_claim_success(self):
+        for mode, count in [('ignored', 3), ('frozen', 1), ('no_buttons', 0), ('stop', 1)]:
+            with self.subTest(mode=mode):
+                runner, clock, clicks, messages = self.bait_runner(mode)
+                if mode == 'no_buttons':
+                    runner.fish.image = 'loading'
+                with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+                    self.assertFalse(runner._switch_bait())
+                self.assertEqual(len(clicks), count)
+                self.assertFalse(any('换饵已确认' in m for m in messages))
+
+    def test_bait_dialog_is_handled_before_cast_and_can_be_disabled(self):
+        runner, clock, clicks, _ = self.bait_runner('ignored')
+        with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+            runner._start_round()
+            self.assertEqual(runner._cast_and_hook(), 'no_bait')
+            runner.settings['auto_switch_bait'] = False
+            self.assertEqual(runner.run(), 'no_bait')
+        self.assertEqual(clicks, [])
+
+    def test_bait_run_recasts_only_after_confirmation_and_stops_on_failure(self):
+        for mode in ('delayed', 'ignored'):
+            runner, clock, clicks, messages = self.bait_runner(mode)
+            runner.max_casts = 1
+            runner._cast_and_hook = Mock(side_effect=['no_bait', 'test_hook'])
+            runner._wait_fight_start = Mock(return_value=True)
+            runner._fight = Mock(return_value=1.)
+            runner._kill_sequence = Mock()
+            runner._wait_result = Mock(return_value='caught')
+            with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+                outcome = runner.run()
+            self.assertEqual(outcome, 'max_casts' if mode == 'delayed' else 'no_bait')
+            self.assertEqual(runner._cast_and_hook.call_count, 2 if mode == 'delayed' else 1)
+
+    def test_bait_repeated_shortage_after_selection_has_bounded_retries(self):
+        runner, clock, _, _ = self.bait_runner('delayed')
+        runner._cast_and_hook = Mock(return_value='no_bait')
+        runner._switch_bait = Mock(return_value=True)
+        with patch('runner.time.perf_counter', side_effect=lambda: clock[0]):
+            self.assertEqual(runner.run(), 'no_bait')
+        self.assertEqual(runner._switch_bait.call_count, 3)
+        self.assertEqual(runner._cast_and_hook.call_count, 4)
+
+    def test_bait_button_hold_releases_finger_when_interrupted(self):
+        events = []
+        work = MuMuController(SimpleNamespace(control=SimpleNamespace(touch=lambda *args: events.append(args))),
+                              dict(config.default_settings(), region=(800, 448)))
+        work.timer = SimpleNamespace(wait=lambda _: (_ for _ in ()).throw(RuntimeError('input interrupted')))
+        with self.assertRaises(RuntimeError):
+            work.click_pixel(492, 118, hold=.05)
+        self.assertEqual(events, [(492, 118, scrcpy.ACTION_DOWN, 1), (492, 118, scrcpy.ACTION_UP, 1)])
 
 
 if __name__ == '__main__':

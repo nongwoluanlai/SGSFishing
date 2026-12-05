@@ -44,7 +44,7 @@ FIELDS = [
     ('misc', 'conversion', '自动兑换竹筹', False, None, None, None,
      '钓完鱼饵自动兑换竹筹；自己兑换过的账号不要开，会花银币'),
     ('misc', 'auto_switch_bait', '鱼饵用完自动切换', True, None, None, None,
-     '鱼饵用完时自动改用鱼饵列表里的第一种；关闭则停止并提示'),
+     '出现鱼饵列表时自动使用第一个可用鱼饵，确认列表关闭后继续；有限重试仍失败或关闭此项则停止并提示'),
     ('misc', 'perf_mode', '老旧设备省电模式', False, None, None, None,
      '钓鱼运行期间暂停界面实时预览图编码，进一步降低老旧电脑 CPU 占用'),
     ('misc', 'debug', '调试窗口', False, None, None, None, '弹出 OpenCV 实时画面并标出张力识别区域，用于排查识别问题'),

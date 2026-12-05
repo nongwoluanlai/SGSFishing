@@ -143,14 +143,17 @@ class FishingRunner:
             if not self.running:
                 return 'stopped'
             how = self._cast_and_hook()
-            if how == 'no_bait' and s.get('auto_switch_bait'):
-                # 换用鱼饵列表里的第一种，然后重新抛竿
-                buttons = self.results.bait_use_buttons(self._frame())
-                if buttons:
-                    self.work.click_pixel(*buttons[0])
-                    self.log('鱼饵用完，已切换到列表里的第一种鱼饵')
+            # 保留首个可用鱼饵策略和换饵失败即停止的兜底；再次不足时也只有限重试。
+            for _ in range(3):
+                if how != 'no_bait' or not s.get('auto_switch_bait') or not self.running:
+                    break
+                if self._switch_bait():
                     self.timer.wait(1.5)
                     how = self._cast_and_hook()
+                else:
+                    break
+            if not self.running:
+                return 'stopped'
             if how == 'no_bait':
                 return 'no_bait'
             if how == 'stopped' or not self.running:
@@ -191,7 +194,10 @@ class FishingRunner:
 
     def _start_round(self):
         """有结算框就点「再钓一次」，否则点「开始钓鱼」"""
-        outcome, center = self.results.detect(self._frame())
+        frame = self._frame()
+        if self.results.bait_dialog(frame):
+            return  # 不点弹窗外的开始按钮，以免关掉需要处理的鱼饵列表。
+        outcome, center = self.results.detect(frame)
         if center is not None:
             self.work.click_pixel(*center)
             self.timer.wait(2.0)           # 等进入抛竿场景
@@ -199,11 +205,49 @@ class FishingRunner:
             self.work.click(self.settings['fish'])
             self.timer.wait(2.0)
 
+    def _switch_bait(self, timeout=4.0):
+        """等待按钮、有限重试，并以连续新帧确认列表已关闭；不把发出点击当作成功。"""
+        self._phase('prepare', '更换鱼饵')
+        start = time.perf_counter()
+        last_version = -1
+        attempts = closed_frames = 0
+        clicked_at, closed_since = None, None
+        while self.running and time.perf_counter() - start < timeout:
+            now = time.perf_counter()
+            with self.fish.image_lock:
+                version, captured, frame = self.fish.frame_version, self.fish.capture_time, self.fish.image
+            if version != last_version and frame is not None and 0 <= now - captured <= .45:
+                last_version = version
+                dialog = self.results.bait_dialog(frame)
+                if clicked_at is not None and captured > clicked_at and not dialog:
+                    if closed_since is None:
+                        closed_since = captured
+                    closed_frames += 1
+                    if closed_frames >= 2 and captured - closed_since >= .15:
+                        self.log('换饵已确认：使用按钮点击后，鱼饵列表已关闭')
+                        return True
+                else:
+                    closed_frames, closed_since = 0, None
+                if dialog and attempts < 3 and (clicked_at is None or now - clicked_at >= .70):
+                    buttons = self.results.bait_use_buttons(frame)
+                    if buttons and self.running:
+                        attempts += 1
+                        clicked_at = time.perf_counter()
+                        self.work.click_pixel(*buttons[0], hold=.05)
+                        self.log(f'尝试使用列表中第一个可用鱼饵（{attempts}/3）')
+            self.timer.wait(.05)
+        if self.running:
+            self.log('自动换饵未确认：未识别到可用按钮或列表仍未关闭，停止本轮以免空饵抛竿')
+        return False
+
     def _cast_and_hook(self):
         """上滑抛竿，然后等咬钩并提竿。返回提竿方式；鱼饵不足时返回 'no_bait'"""
         s, fish = self.settings, self.fish
         if not self.running:
             return 'stopped'
+        if self.results.bait_dialog(self._frame()):
+            self.log('检测到鱼饵选择列表，需要先使用可用鱼饵')
+            return 'no_bait'
         self._phase('cast', '抛竿')
         self.work.drag(s['fish'], Direction.UP, self.drag_distance)
         t_cast = time.perf_counter()
@@ -242,8 +286,8 @@ class FishingRunner:
                         'late': '量条阶段超过 3.5s，最终保护补点'}[decision] + '（刺鱼效果以游戏显示为准）'
             if now - last_bait_check > 0.4:
                 last_bait_check = now
-                if self.results.bait_empty(self._frame()):
-                    self.log('当前使用的鱼饵数量不足')
+                if self.results.bait_dialog(self._frame()):
+                    self.log('检测到鱼饵不足提示或鱼饵选择列表')
                     return 'no_bait'
             if now - t_cast >= timeout:
                 self.work.click(s['click'])

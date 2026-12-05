@@ -106,10 +106,14 @@ class MuMuController:
     def mouse_click(self, target_pos):
         self.click(target_pos)
 
-    def click_pixel(self, x, y):
+    def click_pixel(self, x, y, hold=0.0):
         """点击指定的像素坐标（不带随机偏移），用于模板匹配到的按钮"""
         self._controller.control.touch(x, y, scrcpy.ACTION_DOWN, 1)
-        self._controller.control.touch(x, y, scrcpy.ACTION_UP, 1)
+        try:
+            if hold > 0:
+                self.timer.wait(min(.1, float(hold)))
+        finally:
+            self._controller.control.touch(x, y, scrcpy.ACTION_UP, 1)
 
     def lambda_click(self, target_pos):
         self.click(target_pos)

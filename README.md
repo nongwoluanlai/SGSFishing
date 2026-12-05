@@ -10,7 +10,7 @@
 
 ```text
 SGSFishing/
-├── windows/           # Windows PC 版（V1.3.3）：多模拟器直采 + 桌面可视化仪表盘 + 混淆打包脚本
+├── windows/           # Windows PC 版（V1.3.4）：多模拟器直采 + 桌面可视化仪表盘 + 混淆打包脚本
 └── android-autojs6/   # Android 手机版（V1.1.4）：纯手机端悬浮控制条 + 全面屏适配 + 自定义拖动锚点
 ```
 

@@ -81,12 +81,35 @@ class ResultDetector:
             return False
         return self._match(frame, 'bait_empty')[0] >= self.BAIT_THRESHOLD
 
+    def bait_dialog(self, frame):
+        """需要选饵的列表；不足提示文字可能已消失，仍可用按钮及其浅色条目背景确认。"""
+        normalized, scale = self._normalize(frame)
+        if normalized is None:
+            return False
+        if self._match(normalized, 'bait_empty')[0] >= self.BAIT_THRESHOLD:
+            return True  # 保留原不足文字识别，包含列表暂时没有可用鱼饵的情况。
+        th, tw = self.templates['bait_use'].shape[:2]
+        for x, y in self.bait_use_buttons(frame):
+            x, y = round(x / scale), round(y / scale)
+            # 使用按钮左侧应为鱼饵条目的米色背景，避免只凭其它界面的同名按钮操作。
+            row = normalized[max(0, y - th):y + th, max(0, x - 2 * tw):max(0, x - round(.6 * tw))]
+            if row.size == 0:
+                continue
+            hsv = cv2.cvtColor(row, cv2.COLOR_BGR2HSV)
+            beige = ((hsv[..., 0] >= 10) & (hsv[..., 0] <= 40)
+                     & (hsv[..., 1] <= 100) & (hsv[..., 2] >= 140))
+            if float(beige.mean()) >= .60:
+                return True
+        return False
+
     def bait_use_buttons(self, frame):
         """鱼饵窗口里所有「使用」按钮的中心坐标，按从上到下排列"""
         frame, scale = self._normalize(frame)
         if frame is None:
             return []
         tpl = self.templates['bait_use']
+        if any(a < b for a, b in zip(frame.shape[:2], tpl.shape[:2])):
+            return []
         res = cv2.matchTemplate(frame, tpl, cv2.TM_CCOEFF_NORMED)
         th, tw = tpl.shape[:2]
         candidates = np.argwhere(res >= self.BAIT_THRESHOLD)
