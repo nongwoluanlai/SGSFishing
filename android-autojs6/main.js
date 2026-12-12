@@ -101,11 +101,11 @@ function hidePersistentAnchors() {
     });
 }
 
-/** 构造纯镂空边框 Drawable（内部 100% 透明，不影响 OpenCV 像素识别） */
-function makeOutlineBg(hexColor, strokePx, radiusPx) {
+/** 构造识别框 Drawable（fillColor=0x00000000 为纯镂空，带透明度为半透明填充态） */
+function makeBoxBg(fillColorInt, strokeHex, strokePx, radiusPx) {
     var gd = new android.graphics.drawable.GradientDrawable();
-    gd.setColor(0x00000000);
-    gd.setStroke(strokePx || 3, colors.parseColor(hexColor));
+    gd.setColor(fillColorInt);
+    gd.setStroke(strokePx || 3, colors.parseColor(strokeHex));
     if (radiusPx) gd.setCornerRadius(radiusPx);
     return gd;
 }
@@ -123,7 +123,7 @@ function showPersistentAnchors() {
     var mapper = new CoordMapper(sw, sh, saved);
 
     ui.run(function () {
-        // 1. 展示 3 个识别框的镂空描边（内部完全透明不干扰 OpenCV，未拖动项显示当前自动框位置）
+        // 1. 展示 3 个识别框的镂空描边（与校准态同为 rawWindow + 精确像素 setSize，1:1 完全重合）
         var boxes = [
             { rect: mapper.getKillBoxScreen(),    color: '#A78BFA' },
             { rect: mapper.getGaugeBoxScreen(),   color: '#F97316' },
@@ -132,11 +132,10 @@ function showPersistentAnchors() {
         for (var i = 0; i < boxes.length; i++) {
             var b = boxes[i].rect;
             if (!b || b.length !== 4) continue;
-            var wDp = Math.max(20, Math.round(b[2] / density));
-            var hDp = Math.max(14, Math.round(b[3] / density));
-            var fw = floaty.rawWindow(<frame id="box" w={wDp + 'dp'} h={hDp + 'dp'} />);
+            var fw = floaty.rawWindow(<frame id="box" w="*" h="*" />);
+            fw.setSize(b[2], b[3]);
             fw.setTouchable(false);
-            fw.box.setBackground(makeOutlineBg(boxes[i].color, strokePx, 4));
+            fw.box.setBackground(makeBoxBg(0x00000000, boxes[i].color, strokePx, 4));
             setScreenPos(fw, fw.box, b[0], b[1]);
             persistWins.push(fw);
         }
@@ -218,15 +217,17 @@ function openAnchorCalib() {
     var boxWin = null, gaugeWin = null, killWin = null;
     var boxInit = null, gaugeInit = null, killInit = null;
 
+    var strokePx = Math.max(2, Math.round(1.5 * density));
+
     ui.run(function () {
-        // 1. 可拖动终结/斩杀文本识别框（底层，文字置底避免被顶部张力框遮挡）
-        var kwDp = Math.max(100, Math.round(kBox[2] / density));
-        var khDp = Math.max(40, Math.round(kBox[3] / density));
-        killWin = floaty.window(
-            <frame id="box" bg="#38A78BFA" w={kwDp + 'dp'} h={khDp + 'dp'}>
+        // 1. 可拖动终结/斩杀文本识别框（rawWindow + 精确像素 setSize，与镂空态 1:1 像素级重合）
+        killWin = floaty.rawWindow(
+            <frame id="box" w="*" h="*">
                 <text text="终结文字识别框（有偏移再拖）" textColor="#EDE9FE" textSize="10sp" textStyle="bold" gravity="bottom|center_horizontal" padding="0 0 0 4" w="*" h="*" />
             </frame>
         );
+        killWin.setSize(kBox[2], kBox[3]);
+        killWin.box.setBackground(makeBoxBg(0x38A78BFA, '#A78BFA', strokePx, 4));
         setScreenPos(killWin, killWin.box, kBox[0], kBox[1]);
         killWin.box.postDelayed(function () {
             try { killInit = getScreenRect(killWin, killWin.box, kBox[2], kBox[3]); } catch (e) {}
@@ -235,13 +236,13 @@ function openAnchorCalib() {
         calibWins.push(killWin);
 
         // 2. 可拖动刺鱼量条识别框（左侧竖向）
-        var gwDp = Math.max(44, Math.round(gBox[2] / density));
-        var ghDp = Math.max(100, Math.round(gBox[3] / density));
-        gaugeWin = floaty.window(
-            <frame id="box" bg="#44F97316" w={gwDp + 'dp'} h={ghDp + 'dp'}>
+        gaugeWin = floaty.rawWindow(
+            <frame id="box" w="*" h="*">
                 <text text={'刺鱼\n量条框'} textColor="#FFF7ED" textSize="10sp" textStyle="bold" gravity="center" w="*" h="*" />
             </frame>
         );
+        gaugeWin.setSize(gBox[2], gBox[3]);
+        gaugeWin.box.setBackground(makeBoxBg(0x44F97316, '#F97316', strokePx, 4));
         setScreenPos(gaugeWin, gaugeWin.box, gBox[0], gBox[1]);
         gaugeWin.box.postDelayed(function () {
             try { gaugeInit = getScreenRect(gaugeWin, gaugeWin.box, gBox[2], gBox[3]); } catch (e) {}
@@ -250,13 +251,13 @@ function openAnchorCalib() {
         calibWins.push(gaugeWin);
 
         // 3. 可拖动张力条框（顶层，位于终结框上方）
-        var bwDp = Math.max(80, Math.round(tBox[2] / density));
-        var bhDp = Math.max(20, Math.round(tBox[3] / density));
-        boxWin = floaty.window(
-            <frame id="box" bg="#552DD4BF" w={bwDp + 'dp'} h={bhDp + 'dp'}>
+        boxWin = floaty.rawWindow(
+            <frame id="box" w="*" h="*">
                 <text text="张力条框（有偏移再拖）" textColor="#FFFFFF" textSize="10sp" textStyle="bold" gravity="center" w="*" h="*" />
             </frame>
         );
+        boxWin.setSize(tBox[2], tBox[3]);
+        boxWin.box.setBackground(makeBoxBg(0x552DD4BF, '#2DD4BF', strokePx, 4));
         setScreenPos(boxWin, boxWin.box, tBox[0], tBox[1]);
         boxWin.box.postDelayed(function () {
             try { boxInit = getScreenRect(boxWin, boxWin.box, tBox[2], tBox[3]); } catch (e) {}
