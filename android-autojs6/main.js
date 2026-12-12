@@ -136,27 +136,59 @@ function openAnchorCalib() {
     ];
 
     var tBox = mapper.getTensionBoxScreen(); // [x, y, w, h]
+    var gBox = mapper.getGaugeBoxScreen();   // [x, y, w, h]
+    var kBox = mapper.getKillBoxScreen();    // [x, y, w, h]
     var handles = {};
-    var boxWin = null;
-    var boxInitScreen = null;
+    var boxWin = null, gaugeWin = null, killWin = null;
+    var boxInit = null, gaugeInit = null, killInit = null;
 
     ui.run(function () {
-        // 1. 可拖动张力条框（按自动位置初始化，仅在用户实际拖动过时才覆盖自动值）
+        // 1. 可拖动终结/斩杀文本识别框（底层，文字置底避免被顶部张力框遮挡）
+        var kwDp = Math.max(100, Math.round(kBox[2] / density));
+        var khDp = Math.max(40, Math.round(kBox[3] / density));
+        killWin = floaty.window(
+            <frame id="box" bg="#38A78BFA" w={kwDp + 'dp'} h={khDp + 'dp'}>
+                <text text="终结文字识别框（有偏移再拖）" textColor="#EDE9FE" textSize="10sp" textStyle="bold" gravity="bottom|center_horizontal" padding="0 0 0 4" w="*" h="*" />
+            </frame>
+        );
+        setScreenPos(killWin, killWin.box, kBox[0], kBox[1]);
+        killWin.box.postDelayed(function () {
+            try { killInit = getScreenRect(killWin, killWin.box, kBox[2], kBox[3]); } catch (e) {}
+        }, 140);
+        makeDraggable(killWin, killWin.box);
+        calibWins.push(killWin);
+
+        // 2. 可拖动刺鱼量条识别框（左侧竖向）
+        var gwDp = Math.max(44, Math.round(gBox[2] / density));
+        var ghDp = Math.max(100, Math.round(gBox[3] / density));
+        gaugeWin = floaty.window(
+            <frame id="box" bg="#44F97316" w={gwDp + 'dp'} h={ghDp + 'dp'}>
+                <text text={'刺鱼\n量条框'} textColor="#FFF7ED" textSize="10sp" textStyle="bold" gravity="center" w="*" h="*" />
+            </frame>
+        );
+        setScreenPos(gaugeWin, gaugeWin.box, gBox[0], gBox[1]);
+        gaugeWin.box.postDelayed(function () {
+            try { gaugeInit = getScreenRect(gaugeWin, gaugeWin.box, gBox[2], gBox[3]); } catch (e) {}
+        }, 140);
+        makeDraggable(gaugeWin, gaugeWin.box);
+        calibWins.push(gaugeWin);
+
+        // 3. 可拖动张力条框（顶层，位于终结框上方）
         var bwDp = Math.max(80, Math.round(tBox[2] / density));
         var bhDp = Math.max(20, Math.round(tBox[3] / density));
         boxWin = floaty.window(
-            <frame id="box" bg="#442DD4BF" w={bwDp + 'dp'} h={bhDp + 'dp'}>
+            <frame id="box" bg="#552DD4BF" w={bwDp + 'dp'} h={bhDp + 'dp'}>
                 <text text="张力条框（有偏移再拖）" textColor="#FFFFFF" textSize="10sp" textStyle="bold" gravity="center" w="*" h="*" />
             </frame>
         );
         setScreenPos(boxWin, boxWin.box, tBox[0], tBox[1]);
         boxWin.box.postDelayed(function () {
-            try { boxInitScreen = getScreenRect(boxWin, boxWin.box, tBox[2], tBox[3]); } catch (e) {}
-        }, 120);
+            try { boxInit = getScreenRect(boxWin, boxWin.box, tBox[2], tBox[3]); } catch (e) {}
+        }, 140);
         makeDraggable(boxWin, boxWin.box);
         calibWins.push(boxWin);
 
-        // 2. 3 个核心可拖动十字锚点（严格按真实屏幕坐标初始化，零挖孔偏移）
+        // 4. 3 个核心可拖动十字锚点（严格按真实屏幕坐标初始化，零挖孔偏移）
         for (var i = 0; i < defs.length; i++) {
             (function (d) {
                 var w = floaty.window(
@@ -172,10 +204,10 @@ function openAnchorCalib() {
             })(defs[i]);
         }
 
-        // 3. 底部居中双行确认栏
+        // 5. 底部居中双行确认栏
         var bar = floaty.window(
             <vertical bg="#EE0F172A" padding="8 6" gravity="center_horizontal" w="wrap_content" h="wrap_content">
-                <text text="拖动⊕微调位置后点保存" textColor="#CBD5E1" textSize="10sp" padding="0 0 0 5" singleLine="true" />
+                <text text="拖动⊕与识别框微调后点保存" textColor="#CBD5E1" textSize="10sp" padding="0 0 0 5" singleLine="true" />
                 <horizontal gravity="center">
                     <text id="bSave" text="保存" textSize="11sp" textStyle="bold" textColor="#0F172A" bg="#2DD4BF" gravity="center" padding="12 4" margin="0 0 5 0" singleLine="true" />
                     <text id="bReset" text="恢复自动" textSize="11sp" textColor="#FDE68A" bg="#334155" gravity="center" padding="10 4" margin="0 0 5 0" singleLine="true" />
@@ -187,6 +219,10 @@ function openAnchorCalib() {
         setScreenPos(bar, bar.bSave.getParent().getParent(), Math.round(sw * 0.36), Math.round(sh * 0.78));
         calibWins.push(bar);
 
+        function wasMoved(cur, init) {
+            return init && (Math.abs(cur[0] - init[0]) > 12 || Math.abs(cur[1] - init[1]) > 12);
+        }
+
         bar.bSave.click(function () {
             var out = {};
             for (var k in handles) {
@@ -195,14 +231,19 @@ function openAnchorCalib() {
             }
             if (boxWin) {
                 var br = getScreenRect(boxWin, boxWin.box, tBox[2], tBox[3]);
-                var moved = boxInitScreen && (Math.abs(br[0] - boxInitScreen[0]) > 12 || Math.abs(br[1] - boxInitScreen[1]) > 12);
-                if (moved || (saved && saved.tensionBox)) {
-                    out.tensionBox = br;
-                }
+                if (wasMoved(br, boxInit) || (saved && saved.tensionBox)) out.tensionBox = br;
+            }
+            if (gaugeWin) {
+                var gr = getScreenRect(gaugeWin, gaugeWin.box, gBox[2], gBox[3]);
+                if (wasMoved(gr, gaugeInit) || (saved && saved.gaugeBox)) out.gaugeBox = gr;
+            }
+            if (killWin) {
+                var kr = getScreenRect(killWin, killWin.box, kBox[2], kBox[3]);
+                if (wasMoved(kr, killInit) || (saved && saved.killBox)) out.killBox = kr;
             }
             saveAnchors(sw, sh, out);
             closeCalib();
-            toast('已保存 ' + sw + 'x' + sh + ' 自定义锚点');
+            toast('已保存 ' + sw + 'x' + sh + ' 自定义锚点与识别框');
         });
         bar.bReset.click(function () {
             saveAnchors(sw, sh, null);
@@ -287,7 +328,7 @@ win.btnCfg.click(function () {
         var sw = Math.max(device.width, device.height);
         var sh = Math.min(device.width, device.height);
         var hasAnc = !!loadAnchors(sw, sh);
-        var idx = dialogs.select('乱来版设置 (V1.1.4)', [
+        var idx = dialogs.select('乱来版设置 (V1.1.5)', [
             '张力上限：' + cfg.ceiling + '（默认 0.90，断线点 1.00）',
             '提竿微调(ms)：' + cfg.hookOffsetMs,
             '鱼饵用完自动切换：' + (cfg.autoSwitchBait ? '开' : '关'),
@@ -326,5 +367,5 @@ win.btnExit.click(function () {
     exit();
 });
 
-toast('三国杀钓鱼助手-乱来版 V1.1.0 已就绪');
+toast('三国杀钓鱼助手-乱来版 V1.1.5 已就绪');
 setInterval(function () {}, 1000);

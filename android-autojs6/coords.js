@@ -120,6 +120,52 @@ CoordMapper.prototype.getTensionBoxScreen = function () {
     return [p0[0], p0[1], Math.max(60, p1[0] - p0[0]), Math.max(24, p1[1] - p0[1])];
 };
 
+/** 自定义刺鱼量条识别框（800x450 虚拟画布 Rect 或 null 表示使用默认宽域搜索） */
+CoordMapper.prototype.getGaugeRect800 = function () {
+    if (this.anchors && this.anchors.gaugeBox && this.anchors.gaugeBox.length === 4) {
+        var b = this.anchors.gaugeBox; // 真实屏幕像素 [x, y, w, h]
+        var x800 = Math.max(0, Math.min(720, Math.round((b[0] - this.vx0) * 800.0 / this.vw) - 18));
+        var y450 = Math.max(0, Math.min(360, Math.round((b[1] - this.vy0) * 450.0 / this.vh) - 10));
+        var w800 = Math.max(60, Math.min(800 - x800, Math.round(b[2] * 800.0 / this.vw) + 36));
+        var h450 = Math.max(120, Math.min(450 - y450, Math.round(b[3] * 450.0 / this.vh) + 20));
+        return new Rect(x800, y450, w800, h450);
+    }
+    return null;
+};
+
+/** 刺鱼量条框 -> 真实屏幕像素 [x, y, w, h]（初始化在竖向量条默认位置周围） */
+CoordMapper.prototype.getGaugeBoxScreen = function () {
+    if (this.anchors && this.anchors.gaugeBox && this.anchors.gaugeBox.length === 4) {
+        return this.anchors.gaugeBox;
+    }
+    var p0 = this.from800(226, 80);
+    var p1 = this.from800(296, 368);
+    return [p0[0], p0[1], Math.max(50, p1[0] - p0[0]), Math.max(120, p1[1] - p0[1])];
+};
+
+/** 自定义终结/斩杀文本图标识别框（800x450 虚拟画布 Rect） */
+CoordMapper.prototype.getKillRect800 = function () {
+    if (this.anchors && this.anchors.killBox && this.anchors.killBox.length === 4) {
+        var b = this.anchors.killBox;
+        var x800 = Math.max(0, Math.min(700, Math.round((b[0] - this.vx0) * 800.0 / this.vw)));
+        var y450 = Math.max(0, Math.min(380, Math.round((b[1] - this.vy0) * 450.0 / this.vh)));
+        var w800 = Math.max(100, Math.min(800 - x800, Math.round(b[2] * 800.0 / this.vw)));
+        var h450 = Math.max(48, Math.min(450 - y450, Math.round(b[3] * 450.0 / this.vh)));
+        return new Rect(x800, y450, w800, h450);
+    }
+    return new Rect(100, 38, 600, 108);
+};
+
+/** 终结/斩杀文本识别框 -> 真实屏幕像素 [x, y, w, h] */
+CoordMapper.prototype.getKillBoxScreen = function () {
+    if (this.anchors && this.anchors.killBox && this.anchors.killBox.length === 4) {
+        return this.anchors.killBox;
+    }
+    var p0 = this.from800(100, 38);
+    var p1 = this.from800(700, 146);
+    return [p0[0], p0[1], Math.max(120, p1[0] - p0[0]), Math.max(48, p1[1] - p0[1])];
+};
+
 CoordMapper.prototype.from800 = function (x800, y450) {
     return [
         Math.round(this.vx0 + (x800 / 800.0) * this.vw),

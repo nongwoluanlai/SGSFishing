@@ -38,16 +38,16 @@ function matchOne(img, tpl, thresh) {
     return { ok: false, val: mm.maxVal, x: 0, y: 0 };
 }
 
-function Vision(assetsDir, forceRect, cyRect) {
+function Vision(assetsDir, forceRect, cyRect, killRect) {
     this.dir = assetsDir.replace(/\/$/, '') + '/';
     this.FILL_V = 190;
     this.marker = null;
     this.swingRect = null;
 
-    // 800x450 虚拟画布下的标准区域（支持由自定义张力框覆盖）
+    // 800x450 虚拟画布下的标准区域（支持由自定义张力框 / 终结框覆盖）
     this.forceRect = forceRect || new Rect(248, 27, 308, 33);   // [0.31..0.695, 0.06..0.133]
     this.cyRect = cyRect || new Rect(232, 63, 336, 12);         // [0.29..0.71, 0.14..0.1667]
-    this.killRect = new Rect(100, 38, 600, 108);
+    this.killRect = killRect || new Rect(100, 38, 600, 108);
 
     this.tplFinish = loadTpl(this.dir + 'finish.png', Imgcodecs.IMREAD_COLOR, new Size(40, 40));
     this.tplSwing = loadTpl(this.dir + 'swing.png', Imgcodecs.IMREAD_GRAYSCALE, new Size(80, 30));

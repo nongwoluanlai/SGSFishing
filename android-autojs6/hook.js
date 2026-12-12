@@ -41,13 +41,21 @@ function reduceToIntArray(maskMat, dim) {
 }
 
 /**
- * 在 800x450 BGR Mat 上自动定位提竿量条。
+ * 在 800x450 BGR Mat 上自动定位提竿量条（支持自定义 searchRect 覆盖默认宽域区间）。
  * 返回 { pointer: Number|null, zones: [[t0,t1],[b0,b1]]|[], xSpan: [x0,x1]|null }
  */
-function readGauge(bgr800) {
+function readGauge(bgr800, searchRect) {
     var h = bgr800.rows(), w = bgr800.cols();
-    var sx0 = Math.round(w * SEARCH_X0), sx1 = Math.round(w * SEARCH_X1);
-    var sy0 = Math.round(h * SEARCH_Y0), sy1 = Math.round(h * SEARCH_Y1);
+    var sx0, sx1, sy0, sy1;
+    if (searchRect) {
+        sx0 = Math.max(0, Math.min(w - 2, searchRect.x));
+        sy0 = Math.max(0, Math.min(h - 2, searchRect.y));
+        sx1 = Math.max(sx0 + 10, Math.min(w, searchRect.x + searchRect.width));
+        sy1 = Math.max(sy0 + 20, Math.min(h, searchRect.y + searchRect.height));
+    } else {
+        sx0 = Math.round(w * SEARCH_X0); sx1 = Math.round(w * SEARCH_X1);
+        sy0 = Math.round(h * SEARCH_Y0); sy1 = Math.round(h * SEARCH_Y1);
+    }
     var gw = sx1 - sx0, gh = sy1 - sy0;
 
     var roi = bgr800.submat(new Rect(sx0, sy0, gw, gh));

@@ -73,7 +73,8 @@ FishingRunner.prototype.run = function (maxCasts) {
     var mapper = new CoordMapper(first.getWidth(), first.getHeight(), anchors);
     var assetsDir = files.cwd() + '/assets';
     if (!files.exists(assetsDir)) assetsDir = files.cwd() + '/SGSFishing/assets';
-    var vis = new Vision(assetsDir, mapper.getForceRect800(), mapper.getCyRect800());
+    var vis = new Vision(assetsDir, mapper.getForceRect800(), mapper.getCyRect800(), mapper.getKillRect800());
+    this._gaugeRect800 = mapper.getGaugeRect800();
 
     var fishBtn = mapper.getFishBtn();
     var clickBtn = mapper.getClickBtn();
@@ -216,7 +217,7 @@ FishingRunner.prototype._castAndHook = function (mapper, vis, fishBtn, clickBtn,
         var fr = this._grabFrame(mapper, true);
         if (!fr) { sleep(10); continue; }
         // 优先检测提竿量条：量条存在时绝不误判为“已进入遛鱼”
-        var g = hookMod.readGauge(fr.bgr);
+        var g = hookMod.readGauge(fr.bgr, this._gaugeRect800);
         if (!g.zones.length) {
             var isFight = vis.detectFinish(fr.bgr, fr.tl);
             if (isFight) { this._releaseFrame(fr); return '已进入遛鱼'; }
