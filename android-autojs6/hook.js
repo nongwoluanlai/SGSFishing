@@ -62,7 +62,8 @@ function readGauge(bgr800) {
         Core.inRange(hsv, new Scalar(0, 80, 105), new Scalar(14, 255, 255), red1);
         Core.inRange(hsv, new Scalar(168, 80, 105), new Scalar(180, 255, 255), red2);
         Core.bitwise_or(red1, red2, red);
-        Core.inRange(hsv, new Scalar(8, 10, 100), new Scalar(38, 85, 210), gray);
+        // 兼容新版游戏变暗的深棕灰轨道（实测 V≈99，下限放宽至 65）
+        Core.inRange(hsv, new Scalar(6, 8, 65), new Scalar(40, 95, 215), gray);
         Core.bitwise_or(gray, green, tmp);
         Core.bitwise_or(tmp, red, body);
 

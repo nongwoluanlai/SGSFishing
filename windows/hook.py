@@ -59,10 +59,10 @@ def read_gauge_detail(frame):
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
 
-    # 放宽色偏/亮度容差，兼容 Vulkan/DX/OpenGL 渲染器、HDR/Limited RGB 与 H.264 压缩
+    # 放宽色偏/亮度容差，兼容新版游戏变暗的深棕灰轨道（V≈99，下限 65）、不同渲染器与 H.264 压缩
     green = (hue >= 50) & (hue <= 98) & (sat >= 55) & (val >= 105)
     red = ((hue <= 14) | (hue >= 168)) & (sat >= 80) & (val >= 105)
-    gray = (hue >= 6) & (hue <= 42) & (sat >= 8) & (sat <= 95) & (val >= 95) & (val <= 215)
+    gray = (hue >= 6) & (hue <= 42) & (sat >= 8) & (sat <= 95) & (val >= 65) & (val <= 215)
 
     gh = sy1 - sy0
     min_g = max(4, int(0.026 * h))

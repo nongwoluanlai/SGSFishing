@@ -114,25 +114,36 @@ Vision.prototype._findMarker = function (bgr800) {
 };
 
 /**
- * 顶部张力条存在检测（100% 居中，不受 2670x1200 超宽屏左缘裁切或挖孔影响）：
- * 判定标准：张力条区域内存在明显的深色边框/轨道 + 竖针或绿/黄/橙高饱和彩色填充。
+ * 顶部张力条存在检测（100% 居中，不受超宽屏左缘裁切影响，且能免疫悬浮窗/背景树枝误判）：
+ * 必须同时满足：
+ * 1) 绿/黄/橙彩色填充占比 >= 3.5%（H∈[8,76]，天然排除悬浮窗青色按钮 H≈85）；
+ * 2) 深色轨道/边框占比 >= 18%；
+ * 3) (填充 | 暗轨) 的横向跨度 >= 75%（真实张力条贯通整个 308px 框，悬浮窗仅占一小段）。
  */
 Vision.prototype.hasTensionBar = function (bgr800) {
-    if (this._findMarker(bgr800) !== null) return true;
     var roi = bgr800.submat(this.forceRect);
     var hsv = new Mat();
     Imgproc.cvtColor(roi, hsv, Imgproc.COLOR_BGR2HSV);
     roi.release();
-    var fillMask = new Mat(), darkMask = new Mat();
-    // 绿/黄/橙彩色填充（S>=95, V>=185）+ 暗轨道（V<=120）
-    Core.inRange(hsv, new Scalar(5, 95, 185), new Scalar(85, 255, 255), fillMask);
-    Core.inRange(hsv, new Scalar(0, 0, 20), new Scalar(180, 140, 120), darkMask);
-    var total = hsv.rows() * hsv.cols();
+    var h = hsv.rows(), w = hsv.cols(), total = h * w;
+    var fillMask = new Mat(), darkMask = new Mat(), bodyMask = new Mat(), colSum = new Mat();
+    Core.inRange(hsv, new Scalar(8, 100, 190), new Scalar(76, 255, 255), fillMask);
+    Core.inRange(hsv, new Scalar(0, 0, 25), new Scalar(180, 140, 125), darkMask);
+    Core.bitwise_or(fillMask, darkMask, bodyMask);
     var fillR = Core.countNonZero(fillMask) / total;
     var darkR = Core.countNonZero(darkMask) / total;
-    hsv.release(); fillMask.release(); darkMask.release();
-    // 遛鱼时顶部张力条必然既有暗色边框/空轨又有一定比例彩色填充
-    return fillR >= 0.04 && darkR >= 0.18;
+    Core.reduce(bodyMask, colSum, 0, Core.REDUCE_SUM, CvType.CV_32S);
+    var buf = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, w);
+    colSum.get(0, 0, buf);
+    hsv.release(); fillMask.release(); darkMask.release(); bodyMask.release(); colSum.release();
+
+    var need = h * 255 * 0.40;
+    var spanCols = 0;
+    for (var x = 0; x < w; x++) {
+        if (buf[x] >= need) spanCols++;
+    }
+    var spanRatio = spanCols / w;
+    return fillR >= 0.035 && darkR >= 0.18 && spanRatio >= 0.75;
 };
 
 Vision.prototype.detectForce = function (bgr800) {

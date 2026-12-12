@@ -215,10 +215,12 @@ FishingRunner.prototype._castAndHook = function (mapper, vis, fishBtn, clickBtn,
         var tFrame = nowSec();
         var fr = this._grabFrame(mapper, true);
         if (!fr) { sleep(10); continue; }
-        var isFight = vis.detectFinish(fr.bgr, fr.tl);
-        if (isFight) { this._releaseFrame(fr); return '已进入遛鱼'; }
-
+        // 优先检测提竿量条：量条存在时绝不误判为“已进入遛鱼”
         var g = hookMod.readGauge(fr.bgr);
+        if (!g.zones.length) {
+            var isFight = vis.detectFinish(fr.bgr, fr.tl);
+            if (isFight) { this._releaseFrame(fr); return '已进入遛鱼'; }
+        }
         var now = nowSec();
         if (now - lastBait > 0.5 && !g.zones.length) {
             lastBait = now;
