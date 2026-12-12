@@ -346,6 +346,8 @@ function setRunningUI(on) {
 function startFishing() {
     if (workThread && workThread.isAlive()) return;
     closeCalib();
+    // 运行期间临时隐藏持久锚点层（Android 12+ 同应用悬浮窗会拦截无障碍 press 点击），结束时自动恢复展示
+    hidePersistentAnchors();
     setRunningUI(true);
     workThread = threads.start(function () {
         try {
@@ -379,6 +381,7 @@ function startFishing() {
             runner = null;
             setRunningUI(false);
             ui.run(function () { win.status.setText('待机'); });
+            showPersistentAnchors();
         }
     });
 }
