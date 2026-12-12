@@ -12,6 +12,7 @@ var cfg = {
     ceiling: store.get('ceiling', 0.90),
     hookOffsetMs: store.get('hookOffsetMs', 0),
     autoSwitchBait: store.get('autoSwitchBait', true),
+    showAnchors: store.get('showAnchors', true),
     adaptive: store.get('adaptive', null)
 };
 
@@ -19,6 +20,7 @@ function saveCfg() {
     store.put('ceiling', cfg.ceiling);
     store.put('hookOffsetMs', cfg.hookOffsetMs);
     store.put('autoSwitchBait', cfg.autoSwitchBait);
+    store.put('showAnchors', cfg.showAnchors);
     if (cfg.adaptive) store.put('adaptive', cfg.adaptive);
 }
 
@@ -38,6 +40,7 @@ function saveAnchors(w, h, data) {
 var runner = null;
 var workThread = null;
 var calibWins = [];
+var persistWins = [];
 
 var win = floaty.window(
     <vertical bg="#DD0F172A" padding="6 5" w="wrap_content" h="wrap_content">
@@ -89,6 +92,78 @@ function closeCalib() {
     });
 }
 
+function hidePersistentAnchors() {
+    ui.run(function () {
+        for (var i = 0; i < persistWins.length; i++) {
+            try { persistWins[i].close(); } catch (e) {}
+        }
+        persistWins = [];
+    });
+}
+
+/** 构造纯镂空边框 Drawable（内部 100% 透明，不影响 OpenCV 像素识别） */
+function makeOutlineBg(hexColor, strokePx, radiusPx) {
+    var gd = new android.graphics.drawable.GradientDrawable();
+    gd.setColor(0x00000000);
+    gd.setStroke(strokePx || 3, colors.parseColor(hexColor));
+    if (radiusPx) gd.setCornerRadius(radiusPx);
+    return gd;
+}
+
+/** 持久展示已手动保存的锚点与识别框（纯穿透不可拖动，运行中不影响点击与识别） */
+function showPersistentAnchors() {
+    hidePersistentAnchors();
+    if (!cfg.showAnchors) return;
+    var sw = Math.max(device.width, device.height);
+    var sh = Math.min(device.width, device.height);
+    var saved = loadAnchors(sw, sh);
+    if (!saved) return;
+    var density = context.getResources().getDisplayMetrics().density || 3.0;
+    var strokePx = Math.max(2, Math.round(1.5 * density));
+    var mapper = new CoordMapper(sw, sh, saved);
+
+    ui.run(function () {
+        // 1. 展示 3 个识别框的镂空描边（内部完全透明不干扰 OpenCV，未拖动项显示当前自动框位置）
+        var boxes = [
+            { rect: mapper.getKillBoxScreen(),    color: '#A78BFA' },
+            { rect: mapper.getGaugeBoxScreen(),   color: '#F97316' },
+            { rect: mapper.getTensionBoxScreen(), color: '#2DD4BF' }
+        ];
+        for (var i = 0; i < boxes.length; i++) {
+            var b = boxes[i].rect;
+            if (!b || b.length !== 4) continue;
+            var wDp = Math.max(20, Math.round(b[2] / density));
+            var hDp = Math.max(14, Math.round(b[3] / density));
+            var fw = floaty.rawWindow(<frame id="box" w={wDp + 'dp'} h={hDp + 'dp'} />);
+            fw.setTouchable(false);
+            fw.box.setBackground(makeOutlineBg(boxes[i].color, strokePx, 4));
+            setScreenPos(fw, fw.box, b[0], b[1]);
+            persistWins.push(fw);
+        }
+
+        // 2. 展示已保存的 3 个点击锚点（小巧镂空准星 + 标签，点击穿透不可拖动）
+        var pts = [
+            { key: 'click',    label: '抛竿/收线', color: '#2DD4BF' },
+            { key: 'leftPad',  label: '箭头',      color: '#FBBF24' },
+            { key: 'rightPad', label: '风火',      color: '#A78BFA' }
+        ];
+        var pw = Math.round(52 * density), ph = Math.round(32 * density);
+        for (var j = 0; j < pts.length; j++) {
+            var pt = saved[pts[j].key];
+            if (!pt || pt.length !== 2) continue;
+            var pwWin = floaty.rawWindow(
+                <vertical id="pin" gravity="center" w="52dp" h="32dp">
+                    <text text="⊕" textColor={pts[j].color} textSize="14sp" textStyle="bold" gravity="center" />
+                    <text text={pts[j].label} textColor={pts[j].color} textSize="8sp" gravity="center" />
+                </vertical>
+            );
+            pwWin.setTouchable(false);
+            setScreenPos(pwWin, pwWin.pin, Math.max(0, pt[0] - Math.round(pw / 2)), Math.max(0, pt[1] - Math.round(ph / 2)));
+            persistWins.push(pwWin);
+        }
+    });
+}
+
 /** 读取悬浮窗根视图在真实物理屏幕上的坐标（自动消除横屏挖孔/状态栏偏移） */
 function getScreenRect(fw, view, fallbackW, fallbackH) {
     var loc = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, 2);
@@ -115,11 +190,12 @@ function setScreenPos(fw, view, sx, sy) {
 }
 
 function openAnchorCalib() {
-    if (calibWins.length > 0) { closeCalib(); return; }
+    if (calibWins.length > 0) { closeCalib(); showPersistentAnchors(); return; }
     if (workThread && workThread.isAlive()) {
-        toast('请先停止钓鱼再校准锚点');
+        toast('运行中不可拖动锚点，请先停止钓鱼');
         return;
     }
+    hidePersistentAnchors();
     var sw = Math.max(device.width, device.height);
     var sh = Math.min(device.width, device.height);
     var saved = loadAnchors(sw, sh);
@@ -243,15 +319,18 @@ function openAnchorCalib() {
             }
             saveAnchors(sw, sh, out);
             closeCalib();
-            toast('已保存 ' + sw + 'x' + sh + ' 自定义锚点与识别框');
+            showPersistentAnchors();
+            toast('已保存 ' + sw + 'x' + sh + ' 自定义锚点（已开启持久显示）');
         });
         bar.bReset.click(function () {
             saveAnchors(sw, sh, null);
             closeCalib();
+            hidePersistentAnchors();
             toast('已恢复自动适配坐标');
         });
         bar.bCancel.click(function () {
             closeCalib();
+            showPersistentAnchors();
         });
     });
 }
@@ -328,10 +407,11 @@ win.btnCfg.click(function () {
         var sw = Math.max(device.width, device.height);
         var sh = Math.min(device.width, device.height);
         var hasAnc = !!loadAnchors(sw, sh);
-        var idx = dialogs.select('乱来版设置 (V1.1.5)', [
+        var idx = dialogs.select('乱来版设置 (V1.1.6)', [
             '张力上限：' + cfg.ceiling + '（默认 0.90，断线点 1.00）',
             '提竿微调(ms)：' + cfg.hookOffsetMs,
             '鱼饵用完自动切换：' + (cfg.autoSwitchBait ? '开' : '关'),
+            '持久显示已保存锚点：' + (cfg.showAnchors ? '开' : '关'),
             '自定义锚点：' + (hasAnc ? '已启用（点主条「锚点」调整）' : '自动适配'),
             '重置自动调参模型'
         ]);
@@ -351,8 +431,13 @@ win.btnCfg.click(function () {
             cfg.autoSwitchBait = !cfg.autoSwitchBait;
             saveCfg(); toast('自动切换鱼饵：' + (cfg.autoSwitchBait ? '开' : '关'));
         } else if (idx === 3) {
-            openAnchorCalib();
+            cfg.showAnchors = !cfg.showAnchors;
+            saveCfg();
+            if (cfg.showAnchors) showPersistentAnchors(); else hidePersistentAnchors();
+            toast('持久显示锚点：' + (cfg.showAnchors ? '开' : '关'));
         } else if (idx === 4) {
+            openAnchorCalib();
+        } else if (idx === 5) {
             cfg.adaptive = null;
             store.remove('adaptive');
             toast('已重置自动调参模型');
@@ -362,10 +447,12 @@ win.btnCfg.click(function () {
 
 win.btnExit.click(function () {
     closeCalib();
+    hidePersistentAnchors();
     stopFishing();
     win.close();
     exit();
 });
 
-toast('三国杀钓鱼助手-乱来版 V1.1.5 已就绪');
+showPersistentAnchors();
+toast('三国杀钓鱼助手-乱来版 V1.1.6 已就绪');
 setInterval(function () {}, 1000);
