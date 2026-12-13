@@ -24,19 +24,33 @@ TEMPLATES = {
 
 class ResultDetector:
     AGAIN_THRESHOLD = 0.70
+    PRICE_THRESHOLD = 0.62
     TITLE_THRESHOLD = 0.60
     BAIT_THRESHOLD = 0.70
+    # assets/result_price.png 末尾误裁入了示例价格数字「13」(x>=106)，仅保留「最终价格：」部分
+    PRICE_TEXT_WIDTH = 96
 
     def __init__(self, width, height):
         self.templates = {}
+        self.gray_templates = {}
         for key, file in TEMPLATES.items():
             img = cv_imread(get_path('assets/' + file))
+            if key == 'price' and img.shape[1] > self.PRICE_TEXT_WIDTH:
+                img = img[:, :self.PRICE_TEXT_WIDTH]
             h, w = img.shape[:2]
             size = (max(1, round(w * width / BASE_W)), max(1, round(h * height / BASE_H)))
-            self.templates[key] = cv2.resize(img, size, interpolation=cv2.INTER_LINEAR)
+            tpl = cv2.resize(img, size, interpolation=cv2.INTER_LINEAR)
+            self.templates[key] = tpl
+            if key in ('price', 'broke', 'missed'):
+                self.gray_templates[key] = cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY)
 
     def _match(self, frame, key):
         res = cv2.matchTemplate(frame, self.templates[key], cv2.TM_CCOEFF_NORMED)
+        _, score, _, loc = cv2.minMaxLoc(res)
+        return score, loc
+
+    def _match_gray(self, gray, key):
+        res = cv2.matchTemplate(gray, self.gray_templates[key], cv2.TM_CCOEFF_NORMED)
         _, score, _, loc = cv2.minMaxLoc(res)
         return score, loc
 
@@ -52,10 +66,12 @@ class ResultDetector:
             return None, None
         th, tw = self.templates['again'].shape[:2]
         center = (loc[0] + tw // 2, loc[1] + th // 2)
-        if self._match(frame, 'price')[0] >= 0.80:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        price = self._match_gray(gray, 'price')[0]
+        broke = self._match_gray(gray, 'broke')[0]
+        missed = self._match_gray(gray, 'missed')[0]
+        if price >= self.PRICE_THRESHOLD and price >= max(broke, missed):
             return 'caught', center
-        broke = self._match(frame, 'broke')[0]
-        missed = self._match(frame, 'missed')[0]
         if max(broke, missed) >= self.TITLE_THRESHOLD:
             return ('broke' if broke >= missed else 'missed'), center
         return 'ended', center
