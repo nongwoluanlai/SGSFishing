@@ -17,6 +17,25 @@ class Direction(Enum):
     RIGHT = (1, 0)
 
 
+class ReelRhythm:
+    """小幅、成对平衡的节奏变化；不积攒点击，也不越过控制器的最短间隔。"""
+
+    def __init__(self, rng=None):
+        self.rng = rng or random
+        self.scale = 1.0
+        self._paired = None
+
+    def advance(self):
+        if self._paired is None:
+            delta = self.rng.uniform(-.08, .08)
+            self.scale, self._paired = 1.0 + delta, 1.0 - delta
+        else:
+            self.scale, self._paired = self._paired, None
+
+    def hold(self, gap):
+        return min(.040, max(.008, gap * self.rng.uniform(.26, .34)))
+
+
 class MuMuController:
     def __init__(self, controller: scrcpy.Client, settings: dict, default_offset: int = 2):
         self.default_offset = default_offset
@@ -58,13 +77,43 @@ class MuMuController:
         self._controller.control.touch(real[0], real[1], scrcpy.ACTION_DOWN, 1)
         self._controller.control.touch(real[0], real[1], scrcpy.ACTION_UP, 1)
 
+    def reel_click(self, target_pos, hold, on_down):
+        """收线轻点：有短暂按压，按下时就登记在途点击；异常仍抬起同一手指。"""
+        pos = self.coordinate.get_coordinate(*target_pos)
+        x, y = self._get_real_pos(pos)
+        control = self._controller.control
+        control.touch(x, y, scrcpy.ACTION_DOWN, 1)
+        try:
+            on_down(time.perf_counter())
+            self.timer.wait(min(.040, max(.008, float(hold))))
+        finally:
+            control.touch(x, y, scrcpy.ACTION_UP, 1)
+
+    def burst(self, target_pos, distance):
+        """按住收线按钮再向上滑动，全程使用同一手指，异常时也确保抬起。"""
+        x, y = self.coordinate.get_coordinate(*target_pos)
+        end_y = max(0, round(y - distance))
+        control = self._controller.control
+        control.touch(x, y, scrcpy.ACTION_DOWN, 1)
+        try:
+            self.timer.wait(0.08)
+            for step in range(1, 13):
+                control.touch(x, round(y + (end_y - y) * step / 12), scrcpy.ACTION_MOVE, 1)
+                self.timer.wait(0.015)
+        finally:
+            control.touch(x, end_y, scrcpy.ACTION_UP, 1)
+
     def mouse_click(self, target_pos):
         self.click(target_pos)
 
-    def click_pixel(self, x, y):
+    def click_pixel(self, x, y, hold=0.0):
         """点击指定的像素坐标（不带随机偏移），用于模板匹配到的按钮"""
         self._controller.control.touch(x, y, scrcpy.ACTION_DOWN, 1)
-        self._controller.control.touch(x, y, scrcpy.ACTION_UP, 1)
+        try:
+            if hold > 0:
+                self.timer.wait(min(.1, float(hold)))
+        finally:
+            self._controller.control.touch(x, y, scrcpy.ACTION_UP, 1)
 
     def lambda_click(self, target_pos):
         self.click(target_pos)

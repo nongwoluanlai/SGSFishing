@@ -4,6 +4,7 @@
 FIELDS 是界面设置表单的唯一数据源：(分组, 键, 标题, 默认值, 最小值, 最大值, 步长, 说明)。
 """
 import copy
+import math
 import os
 
 import yaml
@@ -21,19 +22,19 @@ GROUPS = [
 
 FIELDS = [
     ('connect', 'port', '模拟器端口 (ADB)', 7555, 1, 65535, 1,
-     'MuMu 一般是 7555 或 16384/16416，雷电 5555；多开时自行查询'),
+     'MuMu 原生直采仅运行一个实例时可保留默认值；多开时填写目标实例的 ADB 端口（如 16384、16416），端口由实例决定，与 Android 版本无关；雷电通常为 5555'),
     ('connect', 'capture_mode', '采集方式', 'auto', None, None, None,
      '自动择优（推荐）：优先 MuMu 原生直采（~1ms 零压缩），其次通用窗口直采（兼容雷电/蓝叠/夜神），最后 scrcpy 兜底'),
     ('tension', 'progress_tracking', '张力上限', 0.85, 0.55, 0.95, 0.01,
      '自动调参允许到达的最高张力。断线点约 0.95，建议不超过 0.85；自动调参从 0.84 起步逐竿微调，封顶 0.88'),
-    ('tension', 'burst_force', '爆发张力', 0.80, 0.0, 1.0, 0.01,
-     '张力条竖针（爆发点）处可触发爆发，脚本会自动识别竖针，识别不到时才用这个值'),
+    ('tension', 'burst_force', '高张力参考线', 0.80, 0.0, 1.0, 0.01,
+     '仪表盘上的张力参考位置，不限制爆发；爆发能量满后自动按住收线按钮上滑'),
     ('tension', 'auto_tune', '自动调参', True, None, None, None,
-     '按每竿结果自动微调张力上限，并把学到的延迟、增益保存到配置文件'),
+     '按每竿结果微调张力上限，并学习提竿停针延迟和保护时点；学到的参数保存到配置文件'),
     ('timing', 'hook_offset_ms', '提竿微调 (毫秒)', 0, -120, 120, 5,
      '默认 0 自动按采集方式匹配；感觉提竿偏早填负值（如 -20），偏晚填正值（如 +20）'),
     ('timing', 'delay_s', '提竿备用延时 (秒)', 6, 1, 15, 0.1,
-     '没识别到提竿量条时，抛竿后等待这么多秒再提竿（正常情况下用不到）'),
+     '抛竿完成后仍未完成视觉提竿时，按此秒数保护提竿，默认 6 秒；量条内另有 0.60 秒、丢针和 3.5 秒保护'),
     ('timing', 'esc_ms', 'ESC 检测间隔 (秒)', 0.05, 0.01, 1.0, 0.01,
      '每隔多久检测一次 ESC，0.05 即每秒 20 次，运行中按 ESC 立即停止'),
     ('timing', 'fish_wait', '两竿间隔 (秒)', 2, 0.5, 10, 0.1, '钓完一竿到开始下一竿之间的等待'),
@@ -43,7 +44,7 @@ FIELDS = [
     ('misc', 'conversion', '自动兑换竹筹', False, None, None, None,
      '钓完鱼饵自动兑换竹筹；自己兑换过的账号不要开，会花银币'),
     ('misc', 'auto_switch_bait', '鱼饵用完自动切换', True, None, None, None,
-     '鱼饵用完时自动改用鱼饵列表里的第一种；关闭则停止并提示'),
+     '出现鱼饵列表时自动使用第一个可用鱼饵，确认列表关闭后继续；有限重试仍失败或关闭此项则停止并提示'),
     ('misc', 'perf_mode', '老旧设备省电模式', False, None, None, None,
      '钓鱼运行期间暂停界面实时预览图编码，进一步降低老旧电脑 CPU 占用'),
     ('misc', 'debug', '调试窗口', False, None, None, None, '弹出 OpenCV 实时画面并标出张力识别区域，用于排查识别问题'),
@@ -147,7 +148,19 @@ def sanitize(settings):
     for key, value in (settings or {}).items():
         if key == 'adaptive':
             if isinstance(value, dict):
-                adaptive = {k: float(v) for k, v in value.items() if k in ('ceiling', 'g', 'd', 'L', 'L_mean')}
+                allowed = ('ceiling', 'g', 'd', 'L', 'L_mean', 'policy_version', 'hook_version',
+                           'hook_base', 'hook_offset', 'hook_height', 'hook_width', 'hook_bias',
+                           'hook_timer', 'hook_timer_target', 'hook_n_latency', 'hook_n_timer')
+                adaptive = {}
+                for k, v in value.items():
+                    if k not in allowed:
+                        continue
+                    try:
+                        number = float(v)
+                        if math.isfinite(number):
+                            adaptive[k] = number
+                    except (TypeError, ValueError, OverflowError):
+                        continue
             continue
         if key not in FIELD_TYPES:
             continue

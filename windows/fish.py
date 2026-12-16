@@ -111,12 +111,11 @@ class Fish:
         self.hook_pointer = None       # 提竿时机量条上的指针纵坐标，None 表示没出现量条
         self.hook_zones = []
         self.hook_x = None             # 量条实际横向范围 (x0, x1)
-        self.marker = None             # 张力条上竖针（爆发点）的相对位置 0~1
+        self.marker = None             # 张力条参考竖针的相对位置 0~1
         self._frame_event = threading.Event()
         self._recent_hook_frames = collections.deque(maxlen=4)
         self._last_hook_snap = 0.0
         self.process_thread = threading.Thread(target=self.process_frame, daemon=True)
-        self.process_thread.start()
         self.thread_lock = threading.Lock()
         self.sets = settings
         self.coordinate = None
@@ -132,6 +131,15 @@ class Fish:
         self._cy_progress = 0
         self.lock = threading.Lock()
         self.kill_event = threading.Event()
+        self._last_fight_time = -1e9
+        self._analysis = dict(version=0, time=0.0, fishing=False, kill=False, force=0.0, burst=0.0,
+                              pointer=None, zones=(), x_span=None, marker=None, swing=False)
+        self.process_thread.start()
+
+    def snapshot(self):
+        """同一张已处理帧的状态，避免把新指针与旧时间戳拼在一起。"""
+        with self.lock:
+            return dict(self._analysis)
 
     @property
     def force(self):
@@ -183,7 +191,7 @@ class Fish:
                                                  cv2.COLOR_BGR2HSV)[:, :, 2])
 
     FILL_V = 195           # 填充部分的最低亮度：绿/黄/橙填充都在 212 以上，竖针针身不超过 190，空白轨道约 98
-    DEFAULT_MARKER = 0.80  # 没检测到竖针时的爆发点位置
+    DEFAULT_MARKER = 0.80  # 没检测到竖针时的参考位置
 
     def _bar_fill(self, image, tl, br):
         """进度条填充比例（0~1）：逐列看亮度，超过 FILL_V 的列算填充，取最右侧填充列的位置。
@@ -200,7 +208,7 @@ class Fish:
         return (idx.max() + 1) / val.shape[1] if len(idx) else 0.0
 
     def _find_marker(self, image, tl, br):
-        """找张力条上的竖针（爆发点，张力到此即断线）：一列明显偏暗、右侧几列偏亮。返回相对位置 0~1 或 None"""
+        """找张力条上的高张力参考竖针，返回相对位置 0~1 或 None；它不是爆发的触发条件。"""
         roi = image[tl[1]:br[1], tl[0]:br[0]]
         if roi.ndim != 3:
             return None
@@ -211,7 +219,7 @@ class Fish:
         return None
 
     def detect_force(self, image):
-        """鱼线张力（0~1），同时更新爆发点位置 self.marker"""
+        """鱼线张力（0~1），同时更新参考竖针位置 self.marker"""
         if self.marker is None:
             self.marker = self._find_marker(image, self.force_tl, self.force_br)
         return self._bar_fill(image, self.force_tl, self.force_br)
@@ -314,8 +322,10 @@ class Fish:
                 count += 1
                 if count % 2 == 1:
                     start_fish = self.detect_finish(image)
-                    # 斩杀只会在遛鱼或刚结束遛鱼时出现，等待咬钩阶段跳过以省 CPU
-                    start_kill = self.detect_kill(image) if (start_fish or self._start_fish or self._start_kill) else False
+                    if start_fish:
+                        self._last_fight_time = cap_t
+                    # 遛鱼与斩杀之间可能有空白动画，不能丢一帧就永远停止检查斩杀。
+                    start_kill = self.detect_kill(image) if (cap_t - self._last_fight_time < 4.0 or self._start_kill) else False
                     with self.lock:
                         self._start_fish = start_fish
                         if start_kill and not self._start_kill:
@@ -354,8 +364,14 @@ class Fish:
                         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                     with self.lock:
                         self._kill_res = self.match_kill(gray)
-                self.frame_time = cap_t if cap_t > 0 else time.perf_counter()
-                self.processed_version = version
+                with self.lock:
+                    self.frame_time = cap_t if cap_t > 0 else time.perf_counter()
+                    self.processed_version = version
+                    self._analysis = dict(version=version, time=self.frame_time,
+                                          fishing=self._start_fish, kill=self._start_kill,
+                                          force=self._force, burst=self._cy_progress,
+                                          pointer=self.hook_pointer, zones=tuple(self.hook_zones),
+                                          x_span=self.hook_x, marker=self.marker, swing=self.is_swing)
                 if count > 60:
                     count = 0
             except Exception as e:

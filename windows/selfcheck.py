@@ -64,7 +64,7 @@ def run() -> int:
         from cv_utils import cv_imread, get_path
         names = ('u.png', 'd.png', 'l.png', 'r.png', 'feng.png', 'huo.png', 'lei.png', 'dian.png', 'finish.png',
                  'swing.png', 'again.png', 'result_price.png', 'result_broke.png', 'result_missed.png',
-                 'bait_empty.png', 'bait_use.png')
+                 'bait_empty.png', 'bait_use.png', 'bait_exhausted.png')
         missing = [n for n in names if cv_imread(get_path('assets/' + n)) is None]
         check('模板图片资源', not missing, f'{len(names) - len(missing)}/{len(names)} 张可读取')
     except Exception as e:  # noqa: BLE001

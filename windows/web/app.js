@@ -48,7 +48,7 @@
   const S = {
     meta: null, settings: null, savedSettings: null, saved: '', dirty: false, locked: false,
     last: null, logs: [], logStart: 0, nextLog: 0, phaseSince: Date.now(), lastPhase: '',
-    clicks: 0, clickT: performance.now(), rate: 0, previewSeen: false, timers: {},
+    clicks: 0, clickT: performance.now(), rate: 0, previewSeen: false, timers: {}, polling: false,
   };
   const PHASES = [['prepare', '准备'], ['cast', '抛竿'], ['wait_bite', '等待咬钩'], ['hook', '提竿'], ['fight', '遛鱼'], ['result', '结算']];
   const STATUS = {
@@ -66,17 +66,15 @@
   }
 
   async function pollState() {
+    if (S.polling) return;
+    S.polling = true;
     try {
-      const st = await call('/api/state');
-      S.last = st; render(st);
+      const r = await call('/api/telemetry?since=' + S.nextLog);
+      S.last = r.state; render(r.state);
+      if (r.lines.length) appendLogs(r.lines);
+      S.nextLog = r.next;
     } catch (e) { /* 服务暂不可用时静默重试 */ }
-  }
-
-  async function pollLogs() {
-    try {
-      const r = await call('/api/logs?since=' + S.nextLog);
-      if (r.lines.length) { S.nextLog = r.next; appendLogs(r.lines); }
-    } catch (e) { /* ignore */ }
+    finally { S.polling = false; }
   }
 
   function appendLogs(lines) {
@@ -187,7 +185,9 @@
     calib.className = 'badge ' + (st.calibrated ? 'ok' : 'warn');
 
     // 统计
-    $('statCasts').textContent = st.casts;
+    $('statCasts').textContent = st.current_cast || '—';
+    $('statCompleted').textContent = st.casts;
+    $('statUnknown').textContent = st.unknown;
     $('statCaught').textContent = st.caught;
     $('statBroke').textContent = st.broke;
     $('statMissed').textContent = st.missed;
@@ -380,9 +380,15 @@
   }
 
   // ---------- 操作 ----------
+  function requestSettings() {
+    const settings = JSON.parse(JSON.stringify(S.settings));
+    // 学习结果由服务端维护；页面打开时的旧副本不能覆盖刚学到的上限和模型。
+    delete settings.adaptive;
+    return settings;
+  }
   async function doStart() {
     try {
-      const settings = JSON.parse(JSON.stringify(S.settings));
+      const settings = requestSettings();
       if (settings.conversion) {
         const ok = await ask('确认自动兑换竹筹', '兑换完竹筹的账号请勿开启自动兑换，会错误花掉银币。\n确定要开启自动兑换竹筹吗？', '开启并开始');
         if (!ok) return;
@@ -409,7 +415,7 @@
   async function doTest() {
     try {
       $('btnTest').disabled = true;
-      const r = await call('/api/test', { settings: JSON.parse(JSON.stringify(S.settings)) });
+      const r = await call('/api/test', { settings: requestSettings() });
       if (!r.ok) {
         if (r.cancelled) { toast('已取消连接', 'info'); return; }
         throw new Error(r.error || '连接失败');
@@ -425,7 +431,7 @@
   }
   async function doSave() {
     try {
-      const r = await call('/api/settings/save', { settings: S.settings });
+      const r = await call('/api/settings/save', { settings: requestSettings() });
       if (!r.ok) throw new Error(r.error || '保存失败');
       S.saved = JSON.stringify(S.settings); S.savedSettings = JSON.parse(JSON.stringify(S.settings)); updateDirty();
       toast('配置已保存', 'ok');
@@ -553,9 +559,8 @@
       toast('加载失败：' + e.message, 'bad', 8000);
       return;
     }
-    await pollState(); await pollLogs();
+    await pollState();
     S.timers.state = setInterval(pollState, 160);
-    S.timers.logs = setInterval(pollLogs, 450);
     S.timers.preview = setInterval(refreshPreview, 130);
   }
   init();
