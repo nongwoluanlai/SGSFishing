@@ -14,7 +14,7 @@ function FishingRunner(opts) {
     this.onLog = opts.onLog || function (m) { console.log(m); };
     this.running = false;
     this.stats = { casts: 0, caught: 0, broke: 0, missed: 0, tension: 0, phase: '待机' };
-    this.tuner = new tensionMod.AdaptiveCeiling(opts.ceiling || 0.86, opts.savedCeiling);
+    this.tuner = new tensionMod.AdaptiveCeiling(opts.ceiling || 0.90, opts.savedCeiling);
     this.ctl = new tensionMod.TensionController(this.tuner.ceiling);
     if (opts.savedModel) this.ctl.loadModel(opts.savedModel);
     this.hookLatency = Math.max(0.01, Math.min(0.35, 0.085 + (Number(opts.hookOffsetMs) || 0) / 1000.0));

@@ -6,12 +6,12 @@ function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 function TensionController(ceiling) {
     this.g = 0.032;
     this.d = 0.14;
-    this.L = 0.22;
-    this.L_mean = 0.22;
+    this.L = 0.18;
+    this.L_mean = 0.18;
     this.g_hi = 0.04;
     this.n_gain = 0;
     this.n_lat = 0;
-    this.reset(ceiling !== undefined ? ceiling : 0.86);
+    this.reset(ceiling !== undefined ? ceiling : 0.90);
 }
 
 TensionController.prototype.reset = function (ceiling) {
@@ -33,8 +33,8 @@ TensionController.prototype.loadModel = function (saved) {
     if (!saved) return;
     if (saved.g) { this.g = clamp(Number(saved.g), 0.015, 0.16); this.g_hi = Math.max(this.g, 0.03); this.n_gain = Math.max(this.n_gain, 1); }
     if (saved.d) this.d = clamp(Number(saved.d), 0.03, 0.7);
-    if (saved.L) { this.L = clamp(Number(saved.L), 0.06, 0.32); this.n_lat = Math.max(this.n_lat, 1); }
-    if (saved.L_mean) this.L_mean = clamp(Number(saved.L_mean), 0.06, 0.32);
+    if (saved.L) { this.L = clamp(Number(saved.L), 0.06, 0.24); this.n_lat = Math.max(this.n_lat, 1); }
+    if (saved.L_mean) this.L_mean = clamp(Number(saved.L_mean), 0.06, 0.24);
 };
 
 TensionController.prototype.model = function () {
@@ -47,9 +47,9 @@ TensionController.prototype.model = function () {
 };
 
 TensionController.prototype.onFrame = function (t, force) {
-    // 仅在较高张力 (>=0.78) 且单帧骤升 > 0.10 时短暂冷静 0.18s，避免过度保守
-    if (this.frames.length && (force - this._prev_f) > 0.10 && force >= 0.78) {
-        this._surge_until = Math.max(this._surge_until, t + 0.18);
+    // 仅在逼近目标张力且单帧骤升 > 0.12 时短暂冷静 0.14s，避免在较低张力区被误停手
+    if (this.frames.length && (force - this._prev_f) > 0.12 && force >= Math.min(this.ceiling - 0.02, 0.92)) {
+        this._surge_until = Math.max(this._surge_until, t + 0.14);
     }
 
     if (force < 0.99 || this._prev_f >= 0.70) {
@@ -67,8 +67,8 @@ TensionController.prototype.onFrame = function (t, force) {
     if (this.probe) {
         var pt = this.probe[0], pf = this.probe[1];
         if (force > pf + 0.015) {
-            // 手机截屏约 90ms/帧，限制 L 上限 0.32s，避免首帧抖动把在途点击算多导致大鱼张力卡在 0.6
-            var lat = clamp(t - pt, 0.06, 0.32);
+            // 限制 L 上限 0.24s，避免首帧抖动把在途点击算多导致实际张力长期偏低
+            var lat = clamp(t - pt, 0.06, 0.24);
             this.L = this.n_lat === 0 ? lat : (0.7 * this.L + 0.3 * lat);
             this.L_mean = this.n_lat === 0 ? lat : (0.75 * this.L_mean + 0.25 * lat);
             this.n_lat += 1;
@@ -133,14 +133,14 @@ TensionController.prototype.predict = function (t) {
 TensionController.prototype.allow = function (t) {
     if (!this.frames.length) return false;
     var curF = this.frames[this.frames.length - 1][1];
-    // 断线点在 1.00：紧贴用户 ceiling 运行，仅在逼近 ceiling-0.015 或 0.95 时硬停手
-    if (curF >= this.ceiling - 0.015 || curF >= 0.95) return false;
+    // 围绕用户设定的 ceiling 上下微幅波动，仅在超过 ceiling+0.01 或逼近断线点 0.99 时硬停手
+    if (curF >= this.ceiling + 0.01 || curF >= 0.99) return false;
     if (t < this._surge_until) return false;
-    var minGap = (curF < 0.72) ? 0.038 : ((this.n_clicks < 2 && this.n_lat === 0) ? 0.10 : 0.055);
+    var minGap = (curF < this.ceiling - 0.12) ? 0.035 : ((this.n_clicks < 2 && this.n_lat === 0) ? 0.09 : 0.05);
     if (t - this._last_click < minGap) return false;
     var pred = this.predict(t);
-    var margin = Math.max(0.012, 0.35 * this.g);
-    return (pred + this.g) <= (this.ceiling - margin);
+    // 中心化判据：pred + 0.5*g <= ceiling，使实际张力以用户设定值为中心波动，不再整体偏低
+    return (pred + 0.5 * this.g) <= this.ceiling;
 };
 
 TensionController.prototype.onClick = function (t) {
@@ -154,27 +154,19 @@ TensionController.prototype.onClick = function (t) {
     }
 };
 
-function AdaptiveCeiling(nominal, savedCeiling) {
-    this.nominal = clamp(Number(nominal || 0.90), 0.55, 0.96);
-    this.ceiling = savedCeiling !== undefined && savedCeiling !== null
-        ? clamp(Number(savedCeiling), 0.55, this.nominal)
-        : Math.min(0.90, this.nominal);
+function AdaptiveCeiling(nominal) {
+    // 严格锁定用户设定的目标张力（0.80 ~ 0.99，默认 0.90），不再自动下调漂低
+    this.nominal = clamp(Number(nominal || 0.90), 0.80, 0.99);
+    this.ceiling = this.nominal;
 }
 
 AdaptiveCeiling.prototype.onResult = function (caught, maxForce, overshoots) {
-    var prev = this.ceiling;
-    var reason = '';
-    if (!caught) {
-        this.ceiling = clamp(this.ceiling - 0.06, 0.55, this.nominal);
-        reason = '断线，上限 -0.06';
-    } else if (overshoots > 0 || maxForce > this.ceiling + 0.05) {
-        this.ceiling = clamp(this.ceiling - 0.02, 0.55, this.nominal);
-        reason = '过冲求稳，上限 -0.02';
-    } else {
-        this.ceiling = clamp(this.ceiling + 0.02, 0.55, this.nominal);
-        reason = '上鱼顺利，上限 +0.02';
-    }
-    return { ceiling: this.ceiling, changed: Math.abs(this.ceiling - prev) > 1e-6, reason: reason };
+    this.ceiling = this.nominal;
+    return {
+        ceiling: this.ceiling,
+        changed: false,
+        reason: '保持目标张力 ' + this.ceiling.toFixed(2)
+    };
 };
 
 module.exports = { TensionController: TensionController, AdaptiveCeiling: AdaptiveCeiling };

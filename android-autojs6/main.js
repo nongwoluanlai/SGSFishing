@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// 三国杀钓鱼助手-乱来版 (AutoJS6 手机端 V1.1.0)
+// 三国杀钓鱼助手-乱来版 (AutoJS6 手机端 V1.1.8)
 // 悬浮控制条：一键开始/停止、实时张力与上鱼统计、可视化自定义拖动锚点校准、参数设置。
 
 auto.waitFor();
@@ -8,8 +8,12 @@ var CoordMapper = require('./coords.js').CoordMapper;
 var FishingRunner = require('./runner.js').FishingRunner;
 var store = storages.create('sgs_fishing_nwll');
 
+var _initCeiling = Number(store.get('ceiling', 0.90));
+if (isNaN(_initCeiling)) _initCeiling = 0.90;
+_initCeiling = Math.max(0.80, Math.min(0.99, Math.round(_initCeiling * 100) / 100));
+
 var cfg = {
-    ceiling: store.get('ceiling', 0.90),
+    ceiling: _initCeiling,
     hookOffsetMs: store.get('hookOffsetMs', 0),
     autoSwitchBait: store.get('autoSwitchBait', true),
     showAnchors: store.get('showAnchors', true),
@@ -353,7 +357,7 @@ function startFishing() {
         try {
             runner = new FishingRunner({
                 ceiling: cfg.ceiling,
-                savedCeiling: cfg.adaptive ? cfg.adaptive.ceiling : undefined,
+                savedCeiling: cfg.ceiling,
                 savedModel: cfg.adaptive,
                 hookOffsetMs: cfg.hookOffsetMs,
                 autoSwitchBait: cfg.autoSwitchBait,
@@ -411,19 +415,20 @@ win.btnCfg.click(function () {
         var sw = Math.max(device.width, device.height);
         var sh = Math.min(device.width, device.height);
         var hasAnc = !!loadAnchors(sw, sh);
-        var idx = dialogs.select('乱来版设置 (V1.1.6)', [
-            '张力上限：' + cfg.ceiling + '（默认 0.90，断线点 1.00）',
+        var idx = dialogs.select('乱来版设置 (V1.1.8)', [
+            '目标张力：' + cfg.ceiling.toFixed(2) + '（0.80~0.99，默认 0.90）',
             '提竿微调(ms)：' + cfg.hookOffsetMs,
             '鱼饵用完自动切换：' + (cfg.autoSwitchBait ? '开' : '关'),
             '持久显示已保存锚点：' + (cfg.showAnchors ? '开' : '关'),
             '自定义锚点：' + (hasAnc ? '已启用（点主条「锚点」调整）' : '自动适配'),
-            '重置自动调参模型'
+            '重置张力预测模型'
         ]);
         if (idx === 0) {
-            var v = dialogs.rawInput('张力上限 (0.55 ~ 0.96，默认 0.90)', String(cfg.ceiling));
+            var v = dialogs.rawInput('目标张力 (0.80 ~ 0.99，默认 0.90)', cfg.ceiling.toFixed(2));
             if (v !== null && !isNaN(parseFloat(v))) {
-                cfg.ceiling = Math.max(0.55, Math.min(0.96, parseFloat(v)));
-                saveCfg(); toast('已保存张力上限：' + cfg.ceiling);
+                cfg.ceiling = Math.max(0.80, Math.min(0.99, Math.round(parseFloat(v) * 100) / 100));
+                if (cfg.adaptive) cfg.adaptive.ceiling = cfg.ceiling;
+                saveCfg(); toast('已保存目标张力：' + cfg.ceiling.toFixed(2));
             }
         } else if (idx === 1) {
             var o = dialogs.rawInput('提竿微调毫秒（偏早填负、偏晚填正，默认 0）', String(cfg.hookOffsetMs));
@@ -458,5 +463,5 @@ win.btnExit.click(function () {
 });
 
 showPersistentAnchors();
-toast('三国杀钓鱼助手-乱来版 V1.1.6 已就绪');
+toast('三国杀钓鱼助手-乱来版 V1.1.8 已就绪');
 setInterval(function () {}, 1000);
