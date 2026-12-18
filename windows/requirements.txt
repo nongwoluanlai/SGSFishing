@@ -8,3 +8,4 @@ pillow==11.1.0
 pywebview==6.2.1
 pythonnet>=3.0,<3.2
 clr-loader>=0.3
+setuptools<81

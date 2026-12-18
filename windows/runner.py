@@ -142,10 +142,17 @@ class FishingRunner:
                 self.timer.wait(2.0)
                 continue
 
-            duration = self._fight()
-            if not self.running:
-                return 'stopped'
-            self._kill_sequence()
+            duration = 0.0
+            while self.running:
+                duration += self._fight()
+                if not self.running:
+                    return 'stopped'
+                did_kill = self._kill_sequence()
+                if not self.running:
+                    return 'stopped'
+                if did_kill and self.fish.start_fish and duration < self.MAX_FIGHT:
+                    continue
+                break
             outcome = self._wait_result()
             if outcome == 'caught':
                 fish_count += 1
@@ -245,17 +252,19 @@ class FishingRunner:
                     last_swing = t
                     work.drag(s['swing_p'], Direction.LEFT, self.drag_distance)
                     work.drag(s['swing_p'], Direction.RIGHT, self.drag_distance)
-                burst_force = (min(float(s['burst_force']), fish.marker - 0.02)
-                               if fish.marker else float(s['burst_force']))
-                if fish.cy_progress >= 0.99 and burst_force <= fish.force < 0.99 and t - last_burst > 1.2:
+                # 爆发条满（>=0.95）即可上滑触发爆发，不再被张力 >= burst_force 卡住
+                if fish.cy_progress >= 0.95 and 0.05 <= fish.force < 0.99 and t - last_burst > 1.2:
                     last_burst = t
-                    work.drag(s['click'], Direction.UP, self.drag_distance)
+                    burst_dist = max(self.drag_distance, int(s['region'][0] * 0.14))
+                    work.drag(s['click'], Direction.UP, burst_dist)
                     self.log('爆发！')
                     self.timer.wait(0.1)
             else:
+                if fish.start_kill:
+                    return t - start
                 if ended_since is None:
                     ended_since = t
-                elif t - ended_since > 1.0 or fish.start_kill:
+                elif t - ended_since > 1.0:
                     return t - start
             if t - start > self.MAX_FIGHT:
                 self.log('遛鱼超时')
@@ -264,11 +273,11 @@ class FishingRunner:
         return time.perf_counter() - start
 
     def _kill_sequence(self):
-        """出现斩杀（方向按钮）界面时按提示依次点击"""
+        """出现斩杀（致命一击方向按钮）界面时按提示依次点击"""
         fish = self.fish
         start = time.perf_counter()
         while self.running and not fish.start_kill and not fish.start_fish:
-            if self.results.detect(self._frame())[0] is not None or time.perf_counter() - start > 1.5:
+            if self.results.detect(self._frame())[0] is not None or time.perf_counter() - start > 2.0:
                 return False
             self.timer.wait(0.02)
         if not self.running or not fish.start_kill:
@@ -278,15 +287,25 @@ class FishingRunner:
         while fish.start_kill and self.running:
             res = fish.kill_res
             if res:
-                self.log(f"斩杀：{''.join(res)}")
+                self.log(f"斩杀：{' '.join(res)}")
                 self.work.kill(res)
-                self.timer.wait(2)
+                with fish.lock:
+                    fish._kill_res = []
+                # 等斩杀界面退出（或进入下一波），最多等 1.5s
+                wait_start = time.perf_counter()
+                while self.running and fish.start_kill and time.perf_counter() - wait_start < 1.5:
+                    self.timer.wait(0.05)
                 if not fish.start_kill:
                     break
             else:
-                self.timer.wait(0.005)
+                self.timer.wait(0.01)
         fish.kill_event.clear()
-        self.timer.wait(1.5)
+        # 斩杀结束后稍等片刻，让游戏切到结算框或回到遛鱼界面
+        wait_after = time.perf_counter()
+        while self.running and not fish.start_fish and time.perf_counter() - wait_after < 1.2:
+            if self.results.detect(self._frame())[0] is not None:
+                break
+            self.timer.wait(0.05)
         return True
 
     def _peek_result(self):
@@ -295,23 +314,36 @@ class FishingRunner:
     def _wait_result(self, timeout=8.0):
         self._phase('result', '结算')
         start = time.perf_counter()
+        ended_since = None
         while self.running:
             outcome = self._peek_result()
-            if outcome is not None:
+            if outcome in ('caught', 'broke', 'missed'):
                 return outcome
-            if time.perf_counter() - start > timeout:
-                return None
+            now = time.perf_counter()
+            if outcome == 'ended':
+                if ended_since is None:
+                    ended_since = now
+                elif now - ended_since >= 1.0:
+                    return 'ended'
+            if now - start > timeout:
+                return 'ended' if ended_since is not None else None
             self.timer.wait(0.05)
         return None
 
     def _finish_cast(self, stats):
         """汇总本竿数据，按结果调整张力上限，并通知界面保存"""
         stats.update(max_force=round(self.ctl.max_force, 3), clicks=self.ctl.n_clicks, model=self.ctl.model())
-        fought = stats['outcome'] in ('caught', 'broke', 'ended', None) and stats.get('duration') is not None
+        outcome = stats['outcome']
+        fought = outcome in ('caught', 'broke', 'ended', None) and stats.get('duration') is not None
         if self.auto and fought:
-            self.tuner.ceiling, why = self.tuner.on_result(stats['outcome'] == 'caught', self.ctl.max_force,
-                                                           self.ctl.overshoots)
-            self.log(why)
+            if outcome == 'caught':
+                self.tuner.ceiling, why = self.tuner.on_result(True, self.ctl.max_force, self.ctl.overshoots)
+                self.log(why)
+            elif outcome == 'broke' or self.ctl.max_force >= 0.92 or self.ctl.overshoots >= 3:
+                self.tuner.ceiling, why = self.tuner.on_result(False, self.ctl.max_force, self.ctl.overshoots)
+                self.log(why)
+            else:
+                self.log(f'结算类型未明确识别，张力上限保持不变（{self.tuner.ceiling:.2f}）')
         self.settings['adaptive'] = {'ceiling': round(self.tuner.ceiling, 3), **self.ctl.model()}
         if self.on_cast_end:
             self.on_cast_end(dict(stats, adaptive=dict(self.settings['adaptive'])))

@@ -217,8 +217,24 @@ class Fish:
         return self._bar_fill(image, self.force_tl, self.force_br)
 
     def detect_ciyu(self, image):
-        """刺鱼（爆发）进度（0~1）"""
-        return self._bar_fill(image, self.cy_tl, self.cy_br)
+        """刺鱼（爆发）进度（0~1）：按橙/金色填充逐列测量，避免亮色背景误判，同时兼容满条高亮"""
+        roi = image[self.cy_tl[1]:self.cy_br[1], self.cy_tl[0]:self.cy_br[0]]
+        if roi.size == 0:
+            return 0.0
+        if roi.ndim != 3:
+            return self._bar_fill(image, self.cy_tl, self.cy_br)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        h = hsv.shape[0]
+        sub = hsv[int(h * 0.25):max(int(h * 0.25) + 1, int(h * 0.85))]
+        orange = (sub[:, :, 0] >= 4) & (sub[:, :, 0] <= 38) & (sub[:, :, 1] >= 80) & (sub[:, :, 2] >= 170)
+        lit = orange.mean(axis=0) >= 0.35
+        w = lit.shape[0]
+        if w == 0:
+            return 0.0
+        csum = np.cumsum(lit.astype(np.int32))
+        cols = np.arange(1, w + 1)
+        valid = np.where(lit & (csum >= 3) & (csum / cols >= 0.75))[0]
+        return float((valid.max() + 1) / w) if len(valid) else 0.0
 
     def detect_finish(self, image):
         """是否处于遛鱼中：左上角出现沙漏图标。
@@ -232,12 +248,19 @@ class Fish:
         return bool(found and x < w * 0.22)
 
     def detect_kill(self, image):
-        """是否进入斩杀（方向按钮）界面（仅搜索斩杀区 ROI，避免全图模板匹配拖慢帧率）"""
+        """是否进入斩杀（致命一击）界面：在左下方向盘「上」按钮附近小 ROI 匹配 assets/u.png。
+
+        顶部提示条图标为灰色且随机出现，而左下方向盘的黄色「上」按钮在整个斩杀阶段固定位于 settings['up'] 处，
+        仅搜索该按钮周边小区域（~120x120），耗时 <0.2ms 且不受顶部随机序列影响。
+        """
         h, w = image.shape[:2]
-        x0 = max(0, self.kill_tl[0] - 8)
-        y0 = max(0, self.kill_tl[1] - 8)
-        x1 = min(w, self.kill_br[0] + 8)
-        y1 = min(h, self.kill_br[1] + 8)
+        ux, uy = self.coordinate.get_coordinate(*self.sets['up'])
+        kw, kh = self.kill_size
+        pad = max(24, kw)
+        x0 = max(0, ux - kw // 2 - pad)
+        y0 = max(0, uy - kh // 2 - pad)
+        x1 = min(w, ux + kw // 2 + pad)
+        y1 = min(h, uy + kh // 2 + pad)
         roi = image[y0:y1, x0:x1]
         if roi.shape[0] < self.kill_image.shape[0] or roi.shape[1] < self.kill_image.shape[1]:
             roi = image
@@ -314,11 +337,11 @@ class Fish:
                 count += 1
                 if count % 2 == 1:
                     start_fish = self.detect_finish(image)
-                    # 斩杀只会在遛鱼或刚结束遛鱼时出现，等待咬钩阶段跳过以省 CPU
-                    start_kill = self.detect_kill(image) if (start_fish or self._start_fish or self._start_kill) else False
+                    # 左下方向盘小 ROI 检测开销极低，始终检测以避免遛鱼→斩杀过场动画期间漏检
+                    start_kill = self.detect_kill(image)
                     with self.lock:
                         self._start_fish = start_fish
-                        if start_kill and not self._start_kill:
+                        if not start_kill or not self._start_kill:
                             self._kill_res = []
                         self._start_kill = start_kill
 
@@ -352,8 +375,10 @@ class Fish:
                 if self._start_kill:
                     if gray is None:
                         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                    kill_res = self.match_kill(gray)
                     with self.lock:
-                        self._kill_res = self.match_kill(gray)
+                        if self._start_kill:
+                            self._kill_res = kill_res
                 self.frame_time = cap_t if cap_t > 0 else time.perf_counter()
                 self.processed_version = version
                 if count > 60:
@@ -385,6 +410,9 @@ class Fish:
         if circles is None:
             return None
         num = circles.shape[1]
+        if num < 4:
+            return None
+        self.kill_match.conf = self.sets['detect_conf']
         result = self.kill_match.match(roi, circles[0])
         start = time.perf_counter()
         while len(result) != num:
