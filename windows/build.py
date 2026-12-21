@@ -16,6 +16,11 @@ import shutil
 import subprocess
 import sys
 
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 APP_NAME = 'SGSFishing'
 RUNTIME_PKG = 'pyarmor_runtime'          # 固定的运行时包名（pyarmor --prefix）
