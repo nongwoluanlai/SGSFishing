@@ -465,6 +465,10 @@
     if (S.last && ['connecting', 'running', 'stopping', 'preview'].includes(S.last.status)) {
       if (!(await ask('退出程序', '正在运行中，确定要停止并退出吗？', '退出'))) return;
     }
+    Object.values(S.timers).forEach((t) => clearInterval(t));
+    S.timers = {};
+    $('btnQuit').disabled = true;
+    toast('正在停止并退出…', 'info', 2000);
     try { await call('/api/quit', {}); } catch (e) { /* 服务已关闭 */ }
   }
 

@@ -197,6 +197,7 @@ class FishingApp:
         self.server = None
         self.port = None
         self.closed = threading.Event()
+        self.on_quit = None
         self._log_seq = 0
         self._logs = collections.deque(maxlen=2000)
         self._preview_cache = (0.0, None)
@@ -302,9 +303,21 @@ class FishingApp:
                     self.set_status('stopping', '正在停止…')
         return True
 
-    def shutdown(self):
+    def shutdown(self, wait_timeout=0.0):
         self.stop()
+        s = self.session
+        if wait_timeout and s is not None and s.is_alive():
+            s.join(timeout=wait_timeout)
         self.closed.set()
+
+    def request_quit(self):
+        self.shutdown(wait_timeout=1.0)
+        cb = self.on_quit
+        if callable(cb):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- 状态 ----------
     def state(self):
@@ -629,7 +642,7 @@ class FishingApp:
                     self._send(200, app.export_diag())
                 elif path == '/api/quit':
                     self._send(200, {'ok': True})
-                    threading.Thread(target=app.shutdown, daemon=True).start()
+                    threading.Thread(target=app.request_quit, daemon=True).start()
                 else:
                     self._send(404, {'ok': False, 'error': 'not found'})
 
@@ -649,7 +662,18 @@ class FishingApp:
 
     def close(self):
         if self.server is not None:
-            self.server.shutdown()
-            self.server.server_close()
+            srv = self.server
+            self.server = None
+            t = threading.Thread(target=srv.shutdown, daemon=True)
+            t.start()
+            t.join(timeout=1.0)
+            try:
+                srv.server_close()
+            except Exception:  # noqa: BLE001
+                pass
         if self._log_file is not None:
-            self._log_file.close()
+            try:
+                self._log_file.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._log_file = None

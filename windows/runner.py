@@ -5,6 +5,7 @@
 张力上限按每竿结果自动微调（tension.AdaptiveCeiling），学到的参数写在 settings['adaptive'] 里，
 由界面保存到配置文件，下次启动沿用。
 """
+import threading
 import time
 
 from oclock import Event
@@ -63,6 +64,7 @@ class FishingRunner:
         self.on_cast_end = on_cast_end      # 每竿结束回调 on_cast_end(stats_dict)
         self.max_casts = max_casts
         self.timer = Event()
+        self._stop_event = threading.Event()
         self.running = True
         self.phase = ('idle', '未开始')      # (阶段键, 中文说明)，供界面显示当前步骤
         self.drag_distance = settings['region'][0] // 10
@@ -84,6 +86,12 @@ class FishingRunner:
 
     def stop(self):
         self.running = False
+        self._stop_event.set()
+
+    def _sleep(self, seconds):
+        """可被 stop() 立即唤醒的等待，避免点击停止/退出时卡等 2 秒"""
+        if seconds > 0 and self.running:
+            self._stop_event.wait(seconds)
 
     def _phase(self, key, text):
         self.phase = (key, text)
@@ -119,7 +127,7 @@ class FishingRunner:
                 if buttons:
                     self.work.click_pixel(*buttons[0])
                     self.log('鱼饵用完，已切换到列表里的第一种鱼饵')
-                    self.timer.wait(1.5)
+                    self._sleep(1.5)
                     how = self._cast_and_hook()
             if how == 'no_bait':
                 return 'no_bait'
@@ -134,13 +142,13 @@ class FishingRunner:
                     self.log('提竿时机不对，鱼脱钩了')
                     no_fish_rounds = 0
                     self._finish_cast({'outcome': 'missed'})
-                    self.timer.wait(s['fish_wait'])
+                    self._sleep(s['fish_wait'])
                     continue
                 no_fish_rounds += 1
                 self.log(f'没有鱼上钩（连续 {no_fish_rounds} 次）')
                 if no_fish_rounds > 1:
                     return 'no_fish'
-                self.timer.wait(2.0)
+                self._sleep(2.0)
                 continue
 
             duration = self._fight()
@@ -155,7 +163,7 @@ class FishingRunner:
             self.log({'caught': '上鱼！', 'broke': '鱼线断了', 'ended': '本竿结束',
                       None: '未识别到结算框'}.get(outcome, outcome) +
                      f"（张力峰值 {stats['max_force']:.2f}，点击 {stats['clicks']} 次，用时 {duration:.1f}s）")
-            self.timer.wait(s['fish_wait'])
+            self._sleep(s['fish_wait'])
         return 'stopped'
 
     def _start_round(self):
@@ -163,10 +171,10 @@ class FishingRunner:
         outcome, center = self.results.detect(self._frame())
         if center is not None:
             self.work.click_pixel(*center)
-            self.timer.wait(2.0)           # 等进入抛竿场景
+            self._sleep(2.0)           # 等进入抛竿场景
         else:
             self.work.click(self.settings['fish'])
-            self.timer.wait(2.0)
+            self._sleep(2.0)
 
     def _cast_and_hook(self):
         """上滑抛竿，然后等咬钩并提竿。返回提竿方式；鱼饵不足时返回 'no_bait'"""
@@ -288,13 +296,13 @@ class FishingRunner:
             if res:
                 self.log(f"斩杀：{''.join(res)}")
                 self.work.kill(res)
-                self.timer.wait(2)
+                self._sleep(2.0)
                 if not fish.start_kill:
                     break
             else:
                 self.timer.wait(0.005)
         fish.kill_event.clear()
-        self.timer.wait(1.5)
+        self._sleep(1.5)
         return True
 
     def _peek_result(self):

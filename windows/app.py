@@ -40,6 +40,19 @@ def _fatal(title, text):
         pass
 
 
+def _confirm_close(title, text):
+    """使用原生 Win32 MessageBox 确认关闭，避免在 WebView2 closing 回调里调 evaluate_js('confirm') 导致 UI 线程死锁"""
+    if os.name != 'nt':
+        return True
+    try:
+        import ctypes
+        # MB_YESNO (0x04) | MB_ICONQUESTION (0x20) | MB_DEFBUTTON2 (0x100) | MB_TOPMOST (0x40000)
+        res = ctypes.windll.user32.MessageBoxW(0, text, title, 0x04 | 0x20 | 0x100 | 0x40000)
+        return res == 6  # IDYES
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def run(argv):
     from manual import APP_DATE, APP_VERSION
     from ui import FishingApp
@@ -75,13 +88,23 @@ def run(argv):
 
     window = webview.create_window(f'{APP_NAME} V{APP_VERSION} ({APP_DATE})', app.url, width=1120, height=780,
                                    min_size=(940, 640), background_color='#0b0f17', text_select=True)
+    force_close = threading.Event()
+
+    def _destroy_window():
+        force_close.set()
+        try:
+            window.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    app.on_quit = _destroy_window
 
     def on_closing():
-        if app.status in ('connecting', 'running', 'stopping', 'preview'):
-            answer = window.evaluate_js('confirm("正在运行中，确定要停止并退出吗？")')
-            if not answer or str(answer).lower() in ('false', '0', 'none'):
+        if not force_close.is_set() and app.status in ('connecting', 'running', 'stopping', 'preview'):
+            if not _confirm_close(APP_NAME, '正在运行中，确定要停止并退出吗？'):
                 return False
-        app.shutdown()
+        force_close.set()
+        threading.Thread(target=app.shutdown, daemon=True).start()
         return True
 
     window.events.closing += on_closing
@@ -111,12 +134,13 @@ def run(argv):
         app.log(f'桌面窗口启动失败（{e}），改用浏览器打开', 'err')
         webbrowser.open(app.url)
         app.wait()
-    app.shutdown()
+    app.shutdown(wait_timeout=1.5)
     app.close()
     if '--uitest' in argv:
         print('UITEST', result, flush=True)
         return 0 if result.get('dom') and result.get('api') and 'error' not in result else 1
-    return 0
+    # 兜底退出，避免残留的 ADB/Win32 后台守护线程拖住进程不释放
+    os._exit(0)
 
 
 def main():
