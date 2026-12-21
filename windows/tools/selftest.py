@@ -581,7 +581,7 @@ def test_ui_api():
         code, body, _ = _http('GET', '/api/manual', token)
         m = json.loads(body)
         check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == '2026-11-29')
-        check('接口：标题包含乱来版标识', '乱来版' in ui.APP_NAME)
+        check('接口：程序标题为三国杀钓鱼助手', ui.APP_NAME == '三国杀钓鱼助手')
         code, body, _ = _http('GET', '/api/emulators', token)
         emu_res = json.loads(body)
         check('接口：扫描模拟器接口返回列表', code == 200 and emu_res.get('ok') is True and isinstance(emu_res.get('emulators'), list))

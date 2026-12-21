@@ -15,7 +15,7 @@ import tempfile
 import threading
 import webbrowser
 
-APP_NAME = '三国杀钓鱼助手-乱来版'
+APP_NAME = '三国杀钓鱼助手'
 
 
 def _log_path():

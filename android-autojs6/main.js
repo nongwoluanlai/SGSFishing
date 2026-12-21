@@ -1,5 +1,5 @@
 // -*- coding: utf-8 -*-
-// 三国杀钓鱼助手-乱来版 (AutoJS6 手机端 V1.1.8)
+// 三国杀钓鱼助手 (AutoJS6 手机端 V1.1.8)
 // 悬浮控制条：一键开始/停止、实时张力与上鱼统计、可视化自定义拖动锚点校准、参数设置。
 
 auto.waitFor();
@@ -49,7 +49,7 @@ var persistWins = [];
 var win = floaty.window(
     <vertical bg="#DD0F172A" padding="6 5" w="wrap_content" h="wrap_content">
         <horizontal gravity="center_vertical" padding="0 0 0 4">
-            <text id="drag" text="≡ 乱来版" textColor="#2DD4BF" textSize="11sp" textStyle="bold" padding="2 1" singleLine="true" />
+            <text id="drag" text="≡ 钓鱼助手" textColor="#2DD4BF" textSize="11sp" textStyle="bold" padding="2 1" singleLine="true" />
             <text id="status" text="待机" textColor="#E2E8F0" textSize="11sp" padding="6 1" singleLine="true" />
             <text id="stat" text="0.00 | 0/0" textColor="#94A3B8" textSize="10sp" padding="4 1" singleLine="true" />
         </horizontal>
@@ -415,7 +415,7 @@ win.btnCfg.click(function () {
         var sw = Math.max(device.width, device.height);
         var sh = Math.min(device.width, device.height);
         var hasAnc = !!loadAnchors(sw, sh);
-        var idx = dialogs.select('乱来版设置 (V1.1.8)', [
+        var idx = dialogs.select('三国杀钓鱼助手设置 (V1.1.8)', [
             '目标张力：' + cfg.ceiling.toFixed(2) + '（0.80~0.99，默认 0.90）',
             '提竿微调(ms)：' + cfg.hookOffsetMs,
             '鱼饵用完自动切换：' + (cfg.autoSwitchBait ? '开' : '关'),
@@ -463,5 +463,5 @@ win.btnExit.click(function () {
 });
 
 showPersistentAnchors();
-toast('三国杀钓鱼助手-乱来版 V1.1.8 已就绪');
+toast('三国杀钓鱼助手 V1.1.8 已就绪');
 setInterval(function () {}, 1000);

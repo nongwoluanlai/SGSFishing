@@ -1,4 +1,4 @@
-# 三国杀钓鱼助手-乱来版 (SGSFishing)
+# 三国杀钓鱼助手 (SGSFishing)
 
 三国杀「阿超钓鱼」双端全自动辅助工具，包含 **Windows 电脑模拟器版（Python + OpenCV + WebView2）** 与 **Android 手机端（AutoJS6 + OpenCV 插件）** 两套完整独立源码。
 

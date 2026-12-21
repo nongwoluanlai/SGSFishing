@@ -20,7 +20,7 @@
     "OpenCV"
   ],
   "main": "main.js",
-  "name": "三国杀钓鱼助手-乱来版",
+  "name": "三国杀钓鱼助手",
   "packageName": "com.nwll.sgsfishing",
   "permissions": [
     "android.permission.CAPTURE_VIDEO_OUTPUT",
