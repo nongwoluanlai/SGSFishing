@@ -169,6 +169,7 @@ class Fish:
         self.swing_bright = None
         self._start_kill = False
         self._start_fish = False
+        self._last_fish_t = 0.0
         self._kill_res = []
         self._force = 0.0
         self._cy_progress = 0.0
@@ -366,12 +367,12 @@ class Fish:
         return bool(found and x < w * 0.22)
 
     def _kill_roi_gray(self, image):
-        """裁出斩杀区灰度图（支持传入 BGR 或已转好的灰度图）"""
+        """裁出斩杀区灰度图（适当外扩边距，防止 8 键斩杀左右两端的按钮被裁切）"""
         h, w = image.shape[:2]
-        x0 = max(0, self.kill_tl[0] - 8)
-        y0 = max(0, self.kill_tl[1] - 8)
-        x1 = min(w, self.kill_br[0] + 8)
-        y1 = min(h, self.kill_br[1] + 8)
+        x0 = max(0, self.kill_tl[0] - 24)
+        y0 = max(0, self.kill_tl[1] - 16)
+        x1 = min(w, self.kill_br[0] + 24)
+        y1 = min(h, self.kill_br[1] + 16)
         roi = image[y0:y1, x0:x1]
         if roi.ndim == 3:
             return cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
@@ -465,10 +466,13 @@ class Fish:
                     cur_hx = self._hook_x
 
                 kill_seq = None
+                now_p = time.perf_counter()
                 if count % 2 == 1:
                     cur_fish = self.detect_finish(image)
-                    # 斩杀只会在遛鱼或刚结束遛鱼时出现，等待咬钩阶段跳过以省 CPU
-                    if cur_fish or self._start_fish or cur_kill:
+                    if cur_fish:
+                        self._last_fish_t = now_p
+                    # 遛鱼中及遛鱼结束后 6 秒内持续检测斩杀（沙漏消失后斩杀过渡动画约 1.5~3s）
+                    if cur_fish or self._start_fish or cur_kill or (now_p - self._last_fish_t < 6.0):
                         kill_seq = self.match_kill(image)
                         cur_kill = len(kill_seq) >= 3
                         cur_kill_res = kill_seq if cur_kill else []
@@ -537,12 +541,14 @@ class Fish:
 
     def match_kill(self, image, conf=None):
         """8 模板多峰 NMS 斩杀序列识别：单帧直接返回按 x 排序的按钮序列，不再阻塞线程"""
+        if image is None or self.kill_match is None or self.kill_tl is None:
+            return []
         roi_gray = self._kill_roi_gray(image)
         base_conf = float(self.kill_match.conf if conf is None else conf)
         res = self.kill_match.match_roi(roi_gray, conf=base_conf)
-        # 若刚略低于阈值导致漏检（仅识别到 1~2 个），温和放宽一次再检
-        if 0 < len(res) < 3 and base_conf > 0.56:
-            res2 = self.kill_match.match_roi(roi_gray, conf=max(0.54, base_conf - 0.06))
+        # 2K 缩放画面模板边缘略柔化：若未凑够 3 键，温和放宽一次再检
+        if len(res) < 3 and base_conf > 0.54:
+            res2 = self.kill_match.match_roi(roi_gray, conf=max(0.54, base_conf - 0.08))
             if len(res2) >= len(res):
                 res = res2
         return res

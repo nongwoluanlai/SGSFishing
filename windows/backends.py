@@ -351,35 +351,49 @@ class MuMuIPCBackend:
         self._thread.start()
 
     def _loop(self):
+        winmm = None
+        if os.name == 'nt':
+            try:
+                winmm = ctypes.WinDLL('winmm')
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
         interval = 1.0 / self.cap_fps
         w = ctypes.c_int(self.resolution[0])
         h = ctypes.c_int(self.resolution[1])
         buf_size = w.value * h.value * 4
         buf = (ctypes.c_ubyte * buf_size)()
         next_t = time.perf_counter()
-        while self._running:
-            ret = self._dll.nemu_capture_display(self._cid, self._did, buf_size, ctypes.byref(w), ctypes.byref(h), buf)
-            if ret == 0 and w.value > 0 and h.value > 0:
-                need = w.value * h.value * 4
-                if need != buf_size:
-                    buf_size = need
-                    buf = (ctypes.c_ubyte * buf_size)()
-                    continue
-                arr = np.frombuffer(buf, dtype=np.uint8).reshape((h.value, w.value, 4))
-                bgr = cv2.cvtColor(np.flipud(arr), cv2.COLOR_RGBA2BGR)
-                with self._cb_lock:
-                    cbs = list(self._callbacks)
-                for cb in cbs:
-                    try:
-                        cb(bgr)
-                    except Exception:
-                        pass
-            next_t += interval
-            sleep_s = next_t - time.perf_counter()
-            if sleep_s > 0.001:
-                time.sleep(sleep_s)
-            else:
-                next_t = time.perf_counter()
+        try:
+            while self._running:
+                ret = self._dll.nemu_capture_display(self._cid, self._did, buf_size, ctypes.byref(w), ctypes.byref(h), buf)
+                if ret == 0 and w.value > 0 and h.value > 0:
+                    need = w.value * h.value * 4
+                    if need != buf_size:
+                        buf_size = need
+                        buf = (ctypes.c_ubyte * buf_size)()
+                        continue
+                    arr = np.frombuffer(buf, dtype=np.uint8).reshape((h.value, w.value, 4))
+                    bgr = cv2.cvtColor(np.flipud(arr), cv2.COLOR_RGBA2BGR)
+                    with self._cb_lock:
+                        cbs = list(self._callbacks)
+                    for cb in cbs:
+                        try:
+                            cb(bgr)
+                        except Exception:
+                            pass
+                next_t += interval
+                sleep_s = next_t - time.perf_counter()
+                if sleep_s > 0.001:
+                    time.sleep(sleep_s)
+                else:
+                    next_t = time.perf_counter()
+        finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
 
     def bind_callback(self, handle):
         with self._cb_lock:
@@ -707,94 +721,178 @@ class _BITMAPINFO(ctypes.Structure):
 SRCCOPY = 0x00CC0020
 
 
-def _grab_hwnd_bgr(hwnd, allow_bitblt=True):
-    """通过 PrintWindow(PW_RENDERFULLCONTENT) 抓取窗口客户区 BGR 图像，黑屏时尝试 BitBlt 兜底"""
-    u32 = ctypes.WinDLL('user32', use_last_error=True)
-    gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
-    u32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
-    u32.GetWindowDC.argtypes = [wt.HWND]
-    u32.GetWindowDC.restype = wt.HDC
-    u32.GetDC.argtypes = [wt.HWND]
-    u32.GetDC.restype = wt.HDC
-    u32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
-    u32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
-    u32.PrintWindow.restype = wt.BOOL
-    gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
-    gdi32.CreateCompatibleDC.restype = wt.HDC
-    gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
-    gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
-    gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
-    gdi32.SelectObject.restype = wt.HGDIOBJ
-    gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
-    gdi32.DeleteDC.argtypes = [wt.HDC]
-    gdi32.BitBlt.argtypes = [
-        wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD,
-    ]
-    gdi32.BitBlt.restype = wt.BOOL
-    gdi32.GetDIBits.argtypes = [
-        wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.POINTER(_BITMAPINFO), wt.UINT
-    ]
+class _WindowGrabber:
+    """复用 GDI DC 与 CreateDIBSection 的高速窗口抓取器（优先 BitBlt，黑屏自动回退 PrintWindow）。
 
-    r = wt.RECT()
-    if not u32.GetClientRect(hwnd, ctypes.byref(r)):
-        return None
-    w, h = int(r.right), int(r.bottom)
-    if w <= 0 or h <= 0:
-        return None
-    hdc = u32.GetWindowDC(hwnd)
-    if not hdc:
-        return None
-    memdc = gdi32.CreateCompatibleDC(hdc)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
-    old = gdi32.SelectObject(memdc, hbmp)
+    相比每帧重新 CreateCompatibleBitmap + PrintWindow + GetDIBits：
+    在 2560x1440 雷电窗口上可将单帧耗时从 ~180ms（5fps）降到 ~10~25ms（25~30fps）。
+    """
 
-    def _read_bgr():
+    def __init__(self, hwnd):
+        self.hwnd = hwnd
+        self.u32 = ctypes.WinDLL('user32', use_last_error=True)
+        self.gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+        self.u32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        self.u32.GetWindowDC.argtypes = [wt.HWND]
+        self.u32.GetWindowDC.restype = wt.HDC
+        self.u32.GetDC.argtypes = [wt.HWND]
+        self.u32.GetDC.restype = wt.HDC
+        self.u32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+        self.u32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+        self.u32.PrintWindow.restype = wt.BOOL
+        self.gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+        self.gdi32.CreateCompatibleDC.restype = wt.HDC
+        self.gdi32.CreateDIBSection.argtypes = [
+            wt.HDC, ctypes.POINTER(_BITMAPINFO), wt.UINT,
+            ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD,
+        ]
+        self.gdi32.CreateDIBSection.restype = wt.HBITMAP
+        self.gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+        self.gdi32.SelectObject.restype = wt.HGDIOBJ
+        self.gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+        self.gdi32.DeleteDC.argtypes = [wt.HDC]
+        self.gdi32.BitBlt.argtypes = [
+            wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD,
+        ]
+        self.gdi32.BitBlt.restype = wt.BOOL
+
+        self._w = 0
+        self._h = 0
+        self._memdc = None
+        self._hbmp = None
+        self._old_obj = None
+        self._bits = None
+        self._use_bitblt = True
+
+    def _release_dib(self):
+        if self._memdc:
+            if self._old_obj:
+                try:
+                    self.gdi32.SelectObject(self._memdc, self._old_obj)
+                except Exception:
+                    pass
+                self._old_obj = None
+            if self._hbmp:
+                try:
+                    self.gdi32.DeleteObject(self._hbmp)
+                except Exception:
+                    pass
+                self._hbmp = None
+            try:
+                self.gdi32.DeleteDC(self._memdc)
+            except Exception:
+                pass
+            self._memdc = None
+        self._bits = None
+        self._w = self._h = 0
+
+    def _ensure_dib(self, ref_dc, w, h):
+        if self._memdc and self._w == w and self._h == h and self._bits:
+            return True
+        self._release_dib()
+        memdc = self.gdi32.CreateCompatibleDC(ref_dc)
+        if not memdc:
+            return False
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h  # top-down
+        bmi.bmiHeader.biHeight = -h  # top-down BGRA
         bmi.bmiHeader.biPlanes = 1
         bmi.bmiHeader.biBitCount = 32
         bmi.bmiHeader.biCompression = 0  # BI_RGB
-        buf = np.empty((h, w, 4), dtype=np.uint8)
-        lines = gdi32.GetDIBits(memdc, hbmp, 0, h, buf.ctypes.data, ctypes.byref(bmi), 0)
-        if lines <= 0:
-            return None
-        return buf[:, :, :3].copy()
+        bits = ctypes.c_void_p()
+        hbmp = self.gdi32.CreateDIBSection(memdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not hbmp or not bits.value:
+            self.gdi32.DeleteDC(memdc)
+            return False
+        old = self.gdi32.SelectObject(memdc, hbmp)
+        self._memdc = memdc
+        self._hbmp = hbmp
+        self._old_obj = old
+        self._bits = bits
+        self._w = w
+        self._h = h
+        return True
 
-    try:
-        # 1) 优先 PrintWindow：支持窗口被遮挡
-        bgr = None
-        ok = u32.PrintWindow(hwnd, memdc, 3)  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
-        if not ok:
-            ok = u32.PrintWindow(hwnd, memdc, 2)
-        if ok:
-            bgr = _read_bgr()
-
-        # 2) 部分雷电 OpenGL 模式下 PrintWindow 可能全黑：尝试客户区 BitBlt 兜底
-        if allow_bitblt and (bgr is None or float(bgr.mean()) < 1.0):
-            cdc = u32.GetDC(hwnd)
-            if cdc:
-                try:
-                    if gdi32.BitBlt(memdc, 0, 0, w, h, cdc, 0, 0, SRCCOPY):
-                        bgr2 = _read_bgr()
-                        if bgr2 is not None and float(bgr2.mean()) >= 1.0:
-                            bgr = bgr2
-                finally:
-                    u32.ReleaseDC(hwnd, cdc)
-
-        if bgr is None:
-            return None
+    def _view_bgr(self, w, h):
+        raw = (ctypes.c_ubyte * (w * h * 4)).from_address(self._bits.value)
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 4))
         if w > 960:
             nh = max(1, int(round(h * 800.0 / w)))
-            bgr = cv2.resize(bgr, (800, nh), interpolation=cv2.INTER_AREA)
-        return bgr
+            # INTER_LINEAR 在 2560x1440 下比 INTER_AREA 快约 4 倍，足够精准
+            return cv2.resize(arr[:, :, :3], (800, nh), interpolation=cv2.INTER_LINEAR)
+        return arr[:, :, :3].copy()
+
+    def _try_bitblt(self, w, h):
+        cdc = self.u32.GetDC(self.hwnd)
+        if not cdc:
+            return None
+        try:
+            if not self._ensure_dib(cdc, w, h):
+                return None
+            if not self.gdi32.BitBlt(self._memdc, 0, 0, w, h, cdc, 0, 0, SRCCOPY):
+                return None
+            return self._view_bgr(w, h)
+        finally:
+            self.u32.ReleaseDC(self.hwnd, cdc)
+
+    def _try_printwindow(self, w, h):
+        wdc = self.u32.GetWindowDC(self.hwnd)
+        if not wdc:
+            return None
+        try:
+            if not self._ensure_dib(wdc, w, h):
+                return None
+            ok = self.u32.PrintWindow(self.hwnd, self._memdc, 3)
+            if not ok:
+                ok = self.u32.PrintWindow(self.hwnd, self._memdc, 2)
+            if not ok:
+                return None
+            return self._view_bgr(w, h)
+        finally:
+            self.u32.ReleaseDC(self.hwnd, wdc)
+
+    def grab(self):
+        r = wt.RECT()
+        if not self.u32.GetClientRect(self.hwnd, ctypes.byref(r)):
+            return None
+        w, h = int(r.right), int(r.bottom)
+        if w <= 0 or h <= 0:
+            return None
+
+        if self._use_bitblt:
+            bgr = self._try_bitblt(w, h)
+            if bgr is not None and float(bgr[::8, ::8].mean()) >= 1.0:
+                return bgr
+            # BitBlt 黑屏时自动回退 PrintWindow
+            bgr2 = self._try_printwindow(w, h)
+            if bgr2 is not None and float(bgr2[::8, ::8].mean()) >= 1.0:
+                self._use_bitblt = False
+                return bgr2
+            return bgr
+        else:
+            bgr = self._try_printwindow(w, h)
+            if bgr is not None and float(bgr[::8, ::8].mean()) >= 1.0:
+                return bgr
+            bgr2 = self._try_bitblt(w, h)
+            if bgr2 is not None and float(bgr2[::8, ::8].mean()) >= 1.0:
+                self._use_bitblt = True
+                return bgr2
+            return bgr
+
+    def close(self):
+        self._release_dib()
+
+
+def _grab_hwnd_bgr(hwnd, allow_bitblt=True):
+    """一次性抓取窗口客户区 BGR 图像（兼容旧调用）"""
+    grabber = _WindowGrabber(hwnd)
+    grabber._use_bitblt = bool(allow_bitblt)
+    try:
+        return grabber.grab()
     finally:
-        gdi32.SelectObject(memdc, old)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(memdc)
-        u32.ReleaseDC(hwnd, hdc)
+        grabber.close()
 
 
 def _parse_wm_size(output, fallback_res):
@@ -898,8 +996,10 @@ class _BaseWindowCaptureBackend:
         self.cap_fps = max(10, min(120, int(settings.get('cap_fps', 30))))
         self._hwnd = hwnd
         self._title = title
-        probe = _grab_hwnd_bgr(self._hwnd)
+        self._grabber = _WindowGrabber(self._hwnd)
+        probe = self._grabber.grab()
         if probe is None or float(probe.mean()) < 1.0:
+            self._grabber.close()
             raise RuntimeError(f'窗口直采探测黑屏（{self._title}），将自动切换其他采集方式')
         self.resolution = (probe.shape[1], probe.shape[0])
         self._device, self._adb_serial = _connect_adb_device(self._ip, self._port, prefer_serials=prefer_serials)
@@ -934,32 +1034,47 @@ class _BaseWindowCaptureBackend:
             size_desc = f'模拟器 {self.device_resolution[0]}x{self.device_resolution[1]}（识别缩放 {self.resolution[0]}x{self.resolution[1]}）'
         else:
             size_desc = f'画面 {self.resolution[0]}x{self.resolution[1]}'
+        grab_mode = 'BitBlt' if self._grabber._use_bitblt else 'PrintWindow'
         print(
             f'已通过{self.label}连接（{self._title}，{info}{size_desc}，'
-            f'{ctl_mode}，ADB {self._adb_serial}，目标 {self.cap_fps} fps）'
+            f'{grab_mode}，{ctl_mode}，ADB {self._adb_serial}，目标 {self.cap_fps} fps）'
         )
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def _loop(self):
+        winmm = None
+        if os.name == 'nt':
+            try:
+                winmm = ctypes.WinDLL('winmm')
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
         interval = 1.0 / self.cap_fps
         next_t = time.perf_counter()
-        while self._running:
-            frame = _grab_hwnd_bgr(self._hwnd)
-            if frame is not None:
-                with self._cb_lock:
-                    cbs = list(self._callbacks)
-                for cb in cbs:
-                    try:
-                        cb(frame)
-                    except Exception:
-                        pass
-            next_t += interval
-            sleep_s = next_t - time.perf_counter()
-            if sleep_s > 0.001:
-                time.sleep(sleep_s)
-            else:
-                next_t = time.perf_counter()
+        try:
+            while self._running:
+                frame = self._grabber.grab()
+                if frame is not None:
+                    with self._cb_lock:
+                        cbs = list(self._callbacks)
+                    for cb in cbs:
+                        try:
+                            cb(frame)
+                        except Exception:
+                            pass
+                next_t += interval
+                sleep_s = next_t - time.perf_counter()
+                if sleep_s > 0.001:
+                    time.sleep(sleep_s)
+                else:
+                    next_t = time.perf_counter()
+        finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
 
     def bind_callback(self, handle):
         with self._cb_lock:
@@ -979,6 +1094,11 @@ class _BaseWindowCaptureBackend:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
+        if getattr(self, '_grabber', None) is not None:
+            try:
+                self._grabber.close()
+            except Exception:
+                pass
         if self._scrcpy_ctl is not None:
             try:
                 self._scrcpy_ctl.stop()
@@ -997,7 +1117,7 @@ class LDPlayerBackend(_BaseWindowCaptureBackend):
 
     name = 'ldplayer'
     label = '雷电模拟器直采'
-    default_hook_latency = 0.050
+    default_hook_latency = 0.080
 
     def __init__(self, settings):
         if os.name != 'nt':

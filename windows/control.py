@@ -70,7 +70,7 @@ class MuMuController:
         self.click(target_pos)
 
     def kill(self, res):
-        """按识别到的斩杀按钮序列依次点击，每个间隔 0.2 秒"""
+        """按识别到的斩杀按钮序列依次点击，每个间隔 0.15 秒"""
         for r in res:
             self.lambda_click(self.kbs[r])
-            time.sleep(0.2)
+            time.sleep(0.15)

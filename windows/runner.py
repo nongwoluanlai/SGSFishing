@@ -280,30 +280,47 @@ class FishingRunner:
         return time.perf_counter() - start
 
     def _kill_sequence(self):
-        """出现斩杀（方向按钮）界面时按提示依次点击"""
+        """主动检测斩杀（方向按钮）界面并按提示依次点击（兼容沙漏先消失后的 1.5~3s 过渡动画）"""
         fish = self.fish
+        conf = min(float(self.settings.get('detect_conf', 0.65)), 0.58)
+        acted = False
+        wait_timeout = 3.8
         start = time.perf_counter()
-        while self.running and not fish.start_kill and not fish.start_fish:
-            if self.results.detect(self._frame())[0] is not None or time.perf_counter() - start > 1.5:
-                return False
-            self.timer.wait(0.02)
-        if not self.running or not fish.start_kill:
-            return False
-        self._phase('kill', '斩杀')
         fish.kill_event.set()
-        while fish.start_kill and self.running:
-            res = fish.kill_res
-            if res:
-                self.log(f"斩杀：{''.join(res)}")
-                self.work.kill(res)
-                self._sleep(2.0)
-                if not fish.start_kill:
-                    break
-            else:
-                self.timer.wait(0.005)
-        fish.kill_event.clear()
-        self._sleep(1.5)
-        return True
+        try:
+            while self.running and time.perf_counter() - start < wait_timeout:
+                frame = self._frame()
+                if frame is None:
+                    self._sleep(0.03)
+                    continue
+                if self.results.detect(frame)[0] is not None:
+                    return acted
+                seq = fish.match_kill(frame, conf=conf)
+                if len(seq) >= 3:
+                    self._phase('kill', '斩杀')
+                    # 等待 150ms 让全部按钮弹出完整后二次确认，取更完整的序列
+                    self._sleep(0.15)
+                    if not self.running:
+                        return acted
+                    frame2 = self._frame()
+                    if frame2 is not None:
+                        seq2 = fish.match_kill(frame2, conf=max(0.54, conf - 0.02))
+                        if len(seq2) >= len(seq):
+                            seq = seq2
+                    self.log(f"斩杀序列({len(seq)})：{' '.join(seq)}")
+                    self.work.kill(seq)
+                    acted = True
+                    self._sleep(1.2)
+                    # 重置等待计时以支持多轮斩杀，若已进入结算下一循环会自动返回
+                    start = time.perf_counter()
+                    wait_timeout = 2.2
+                    continue
+                if fish.start_fish and not acted:
+                    return False
+                self._sleep(0.04)
+        finally:
+            fish.kill_event.clear()
+        return acted
 
     def _peek_result(self):
         return self.results.detect(self._frame())[0]
@@ -323,7 +340,8 @@ class FishingRunner:
     def _finish_cast(self, stats):
         """汇总本竿数据，按结果调整张力上限，并通知界面保存"""
         stats.update(max_force=round(self.ctl.max_force, 3), clicks=self.ctl.n_clicks, model=self.ctl.model())
-        fought = stats['outcome'] in ('caught', 'broke', 'ended', None) and stats.get('duration') is not None
+        # 仅在明确识别到「上鱼」或「断线」结算时调整上限，避免手动停止或未识别结算误降上限
+        fought = stats['outcome'] in ('caught', 'broke') and stats.get('duration') is not None
         if self.auto and fought:
             self.tuner.ceiling, why = self.tuner.on_result(stats['outcome'] == 'caught', self.ctl.max_force,
                                                            self.ctl.overshoots)

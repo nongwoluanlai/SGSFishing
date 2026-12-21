@@ -226,22 +226,22 @@
           <span class="calib-txt" id="calibBadge">未标定</span>
         </div>
       </section>
+
+      <!-- 运行日志（位于统计框下方，右列与左列底部自然齐平） -->
+      <section class="m-card log-card">
+        <div class="card-head">
+          <h2 class="card-title">运行日志</h2>
+          <div class="tools">
+            <label class="check"><input type="checkbox" id="autoScroll" checked><span>自动滚动</span></label>
+            <button type="button" class="btn soft xs" id="btnDiag" title="导出当前原始帧与日志用于排查识别问题">导出诊断</button>
+            <button type="button" class="btn soft xs" id="btnCopyLog" title="复制全部日志">复制</button>
+            <button type="button" class="btn ghost xs" id="btnClearLog" title="清空显示">清空</button>
+          </div>
+        </div>
+        <div class="log" id="log"></div>
+      </section>
     </div>
   </div>
-
-  <!-- 最底部通栏：运行日志 -->
-  <section class="m-card log-card">
-    <div class="card-head">
-      <h2 class="card-title">运行日志</h2>
-      <div class="tools">
-        <label class="check"><input type="checkbox" id="autoScroll" checked><span>自动滚动</span></label>
-        <button type="button" class="btn soft xs" id="btnDiag" title="导出当前原始帧与日志用于排查识别问题">导出诊断</button>
-        <button type="button" class="btn soft xs" id="btnCopyLog" title="复制全部日志">复制</button>
-        <button type="button" class="btn ghost xs" id="btnClearLog" title="清空显示">清空</button>
-      </div>
-    </div>
-    <div class="log" id="log"></div>
-  </section>
 </main>
 
 <!-- 弹窗 1：完整参数设置 -->

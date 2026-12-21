@@ -16,7 +16,7 @@ import time
 
 G_MIN, G_MAX = 0.002, 0.20
 D_MIN, D_MAX = 0.0, 0.60
-L_MIN, L_MAX = 0.06, 0.60
+L_MIN, L_MAX = 0.05, 0.45
 DISTURB_HOLD = 0.5     # 外部扰动之后这段时间内的数据不用于学习
 
 
@@ -47,10 +47,11 @@ class TensionController:
         for key in ('g', 'd', 'L', 'L_mean'):
             if key in adaptive:
                 setattr(self, key, float(adaptive[key]))
-        self.g = min(max(float(self.g), G_MIN), G_MAX)
+        # 过滤旧版低帧率时可能写入配置的异常大增益/延迟（真实游戏单次增益约 0.015~0.035，延迟 ≤0.26s）
+        self.g = min(max(float(self.g), G_MIN), 0.045)
         self.d = min(max(float(self.d), D_MIN), D_MAX)
-        self.L = min(max(float(self.L), L_MIN), L_MAX)
-        self.L_mean = min(max(float(self.L_mean), L_MIN), L_MAX)
+        self.L = min(max(float(self.L), L_MIN), 0.26)
+        self.L_mean = min(max(float(self.L_mean), L_MIN), 0.26)
         self._sync_g_hi()
         if 'g' in adaptive:
             self.n_gain = max(self.n_gain, 1)
@@ -179,12 +180,15 @@ class TensionController:
             if self.min_force is None or force < self.min_force:
                 self.min_force = force
             dt0 = t - self.first_click
+            frame_dt = (t - self.frames[-2][0]) if len(self.frames) >= 2 else 0.033
             if force >= self.min_force + 0.008:
                 if self.min_force >= self.first_force - 0.003 and dt0 <= 0.65:
-                    self._learn_latency(dt0)
+                    # 仅在帧率很低（frame_dt > 0.08s）时扣除半帧采样量化误差，避免把帧间隔算进延迟
+                    lat_est = dt0 - 0.5 * frame_dt if frame_dt > 0.08 else dt0
+                    self._learn_latency(lat_est)
                 n_landed = max(1, self._clicks_in(self.first_click - 1e-6, t - self.L + 0.03))
-                est_g = (force - self.min_force) / n_landed
-                self.g = min(max(float(est_g), G_MIN), G_MAX)
+                est_g = min(max((force - self.min_force) / n_landed, G_MIN), G_MAX)
+                self.g = float(0.5 * self.g + 0.5 * est_g) if frame_dt > 0.08 else float(est_g)
                 self._sync_g_hi()
                 self.n_gain += 1
                 self.calib_done = True
@@ -204,10 +208,9 @@ class TensionController:
         above = force > self.ceiling + 0.03
         if above and not self.was_above:
             self.overshoots += 1
-            # 超调主要由延迟/刷新步进偏乐观引起：小幅拉长在途窗口 L，避免误把 g 越乘越大导致卡慢
+            # 轻度修正延迟窗口，不把 g_hi 滚雪球式抬高导致张力拉不上去
             if t >= self.disturb_t + DISTURB_HOLD and self._clicks_in(t - 0.5, t) >= 2:
-                self.L = min(self.L + 0.03, L_MAX)
-                self.g_hi = min(self.g_hi * 1.15, G_MAX)
+                self.L = min(self.L + 0.02, L_MAX)
         self.was_above = above
         self._learn_decay_window()
         self._regress()

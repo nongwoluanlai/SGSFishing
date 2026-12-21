@@ -200,8 +200,8 @@ button { cursor: pointer; }
 .step-sep { color: #d2d2d7; font-size: 12px; }
 
 /* ---------- 右侧主控卡 ---------- */
-.control-card { flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 18px; }
-.quick-body { display: flex; flex-direction: column; gap: 18px; }
+.control-card { display: flex; flex-direction: column; gap: 14px; }
+.quick-body { display: flex; flex-direction: column; gap: 14px; }
 .q-block { display: flex; flex-direction: column; gap: 7px; }
 .q-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .q-val { font-family: var(--mono); font-size: 14px; font-weight: 650; color: var(--text); }
@@ -272,14 +272,14 @@ input[type=range]::-webkit-slider-thumb {
 .calib-txt.ok { color: var(--ok); font-weight: 500; }
 .calib-txt.warn { color: var(--warn); }
 
-/* ---------- 底部通栏日志 ---------- */
-.log-card { display: flex; flex-direction: column; }
+/* ---------- 统计框下方日志 ---------- */
+.log-card { flex: 1; min-height: 170px; display: flex; flex-direction: column; }
 .check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-2); cursor: pointer; margin-right: 4px; }
 .check input { accent-color: var(--accent); }
 .log {
-  height: 176px; overflow: auto;
+  flex: 1; min-height: 118px; max-height: 230px; overflow: auto;
   font-family: var(--mono); font-size: 12px; line-height: 1.65;
-  padding: 10px 14px; border-radius: 11px;
+  padding: 10px 12px; border-radius: 11px;
   background: #fafafa; border: 1px solid var(--border);
   color: #3a3a3c; user-select: text; white-space: pre-wrap; word-break: break-all;
 }
