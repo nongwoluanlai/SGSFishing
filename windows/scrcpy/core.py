@@ -70,6 +70,24 @@ class Client:
         self.control_socket_lock = threading.Lock()
         self.stream_loop_thread = None
 
+    @staticmethod
+    def _recv_exact(sock, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError('Unexpected EOF while reading scrcpy header')
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _parse_video_header(first4: bytes, read_more) -> tuple:
+        """兼容 scrcpy 2.x 12 字节视频头（4B codec_id + 4B width + 4B height）与旧版 4 字节头（>HH）"""
+        if first4 in (b'h264', b'h265', b'av01'):
+            wh = read_more(8)
+            return struct.unpack('>II', wh)
+        return struct.unpack('>HH', first4)
+
     def __init_server_connection(self):
         '''
         Connect to android server, there will be two sockets, video and control socket.
@@ -84,15 +102,15 @@ class Client:
         else:
             raise ConnectionError('Failed to connect scrcpy-server after 3 seconds')
 
-        dummy_byte = self.__video_socket.recv(1)
+        dummy_byte = self._recv_exact(self.__video_socket, 1)
         if not len(dummy_byte) or dummy_byte != b'\x00':
             raise ConnectionError('Did not receive Dummy Byte!')
         self.control_socket = self.device.create_connection(Network.LOCAL_ABSTRACT, 'scrcpy')
-        self.device_name = self.__video_socket.recv(64).decode('utf-8').rstrip('\x00')
+        self.device_name = self._recv_exact(self.__video_socket, 64).decode('utf-8', errors='ignore').rstrip('\x00')
         if not len(self.device_name):
             raise ConnectionError('Did not receive Device Name!')
-        resolution = self.__video_socket.recv(4)
-        self.resolution = struct.unpack('>HH', resolution)
+        first4 = self._recv_exact(self.__video_socket, 4)
+        self.resolution = self._parse_video_header(first4, lambda n: self._recv_exact(self.__video_socket, n))
         self.__video_socket.setblocking(False)
 
     def __deploy_server(self, force_google_encoder: bool = True):

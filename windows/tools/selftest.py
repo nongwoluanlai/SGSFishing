@@ -168,6 +168,10 @@ def test_control_encoding():
     work.kill(['up', 'left'])
     check('kill 依次点击对应按钮', len(client.parent.control_socket.chunks) == 4)
 
+    check('scrcpy 2.x 12 字节视频头解析（避免把 h264 错解为 26674x13876）',
+          scrcpy.Client._parse_video_header(b'h264', lambda n: struct.pack('>II', 800, 448)) == (800, 448)
+          and scrcpy.Client._parse_video_header(struct.pack('>HH', 800, 450), lambda n: b'') == (800, 450))
+
 
 # ---------------------------------------------------------------- 提竿时机量条
 def test_hook_gauge():

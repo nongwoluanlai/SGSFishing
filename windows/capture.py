@@ -20,6 +20,7 @@ class Capture:
         self.backend = None
         self.backend_name = ''
         self.backend_label = ''
+        self.device_resolution = None
         self.client = None
 
         if mode in BACKENDS:
@@ -34,6 +35,7 @@ class Capture:
                 self.backend = cls(settings)
                 self.backend_name = cls.name
                 self.backend_label = cls.label
+                self.device_resolution = getattr(self.backend, 'device_resolution', None)
                 self.client = self.backend.get_client()
                 return
             except Exception as e:  # noqa: BLE001

@@ -282,6 +282,7 @@ class MuMuIPCBackend:
         self._callbacks = []
         self._cb_lock = threading.Lock()
         self.resolution = None
+        self.device_resolution = None
         self.client = None
         self._connect()
 
@@ -335,6 +336,7 @@ class MuMuIPCBackend:
             self._dll = dll
             self._cid = cid
             self.resolution = (int(w.value), int(h.value))
+            self.device_resolution = self.resolution
             ctrl = _MuMuIPCControl(dll, cid, self._did)
             self.client = _BackendClient(ctrl, self.name, self.default_hook_latency)
             self.client.resolution = self.resolution
@@ -889,7 +891,7 @@ class _BaseWindowCaptureBackend:
     label = '窗口直采'
     default_hook_latency = 0.055
 
-    def __init__(self, settings, hwnd, title, adb_ip, adb_port, prefer_serials=None, extra_info=''):
+    def __init__(self, settings, hwnd, title, adb_ip, adb_port, prefer_serials=None, extra_info='', device_resolution=None):
         self._ip = adb_ip
         self._port = int(adb_port)
         self._adb_serial = None
@@ -901,6 +903,10 @@ class _BaseWindowCaptureBackend:
             raise RuntimeError(f'窗口直采探测黑屏（{self._title}），将自动切换其他采集方式')
         self.resolution = (probe.shape[1], probe.shape[0])
         self._device, self._adb_serial = _connect_adb_device(self._ip, self._port, prefer_serials=prefer_serials)
+        if device_resolution and device_resolution[0] > 0 and device_resolution[1] > 0:
+            self.device_resolution = (int(device_resolution[0]), int(device_resolution[1]))
+        else:
+            self.device_resolution = _query_adb_screen_size(self._device, self.resolution)
 
         # 触控优先复用 scrcpy 低延迟通道（max_width=800 保持 1px 精度、1fps 极低码率几乎零开销），
         # 并通过 _ScaledControl 将采集帧坐标精确映射到触控坐标系
@@ -913,7 +919,7 @@ class _BaseWindowCaptureBackend:
             ctrl = _ScaledControl(sc.control, self.resolution, lambda: sc.resolution or self.resolution)
             ctl_mode = f'scrcpy 触控 {sc.resolution[0]}x{sc.resolution[1]}' if sc.resolution else 'scrcpy 触控'
         except Exception:
-            dev_res = _query_adb_screen_size(self._device, self.resolution)
+            dev_res = self.device_resolution or _query_adb_screen_size(self._device, self.resolution)
             raw_ctrl = _AdbInputControl(self._device, dev_res)
             ctrl = _ScaledControl(raw_ctrl, self.resolution, dev_res)
             ctl_mode = f'ADB 触控 {dev_res[0]}x{dev_res[1]}'
@@ -924,8 +930,12 @@ class _BaseWindowCaptureBackend:
         self._cb_lock = threading.Lock()
         self._running = True
         info = f'{extra_info}，' if extra_info else ''
+        if self.device_resolution and self.device_resolution != self.resolution:
+            size_desc = f'模拟器 {self.device_resolution[0]}x{self.device_resolution[1]}（识别缩放 {self.resolution[0]}x{self.resolution[1]}）'
+        else:
+            size_desc = f'画面 {self.resolution[0]}x{self.resolution[1]}'
         print(
-            f'已通过{self.label}连接（{self._title}，{info}画面 {self.resolution[0]}x{self.resolution[1]}，'
+            f'已通过{self.label}连接（{self._title}，{info}{size_desc}，'
             f'{ctl_mode}，ADB {self._adb_serial}，目标 {self.cap_fps} fps）'
         )
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -1022,6 +1032,7 @@ class LDPlayerBackend(_BaseWindowCaptureBackend):
         target_hwnd = bind_hwnd
 
         prefer = [chosen['emulator_serial'], f'{settings["ip"]}:{chosen["adb_port"]}']
+        dev_res = (chosen['width'], chosen['height']) if chosen.get('width') and chosen.get('height') else None
         super().__init__(
             settings=settings,
             hwnd=target_hwnd,
@@ -1030,6 +1041,7 @@ class LDPlayerBackend(_BaseWindowCaptureBackend):
             adb_port=chosen['adb_port'],
             prefer_serials=prefer,
             extra_info=f'实例 #{chosen["index"]}',
+            device_resolution=dev_res,
         )
 
 
@@ -1069,6 +1081,7 @@ class ScrcpyBackend:
         self.port = int(settings['port'])
         self.target = f'{self.ip}:{self.port}'
         self._adb_serial = None
+        self.device_resolution = None
         self.client = None
         self.device = None
         print('等待模拟器连接（scrcpy）')
@@ -1083,6 +1096,7 @@ class ScrcpyBackend:
             self.client.backend = self.name
             self.client.default_hook_latency = self.default_hook_latency
             self.client.start(True, True)
+            self.device_resolution = _query_adb_screen_size(self.device, self.client.resolution)
             print(f'已通过 scrcpy 连接（{self._adb_serial}，限宽 800，目标 {settings.get("cap_fps", 30)} fps）')
         except Exception:
             self.quit()

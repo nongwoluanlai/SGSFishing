@@ -119,8 +119,11 @@
     const conn = $('conn');
     conn.classList.toggle('live', !!st.connected);
     $('connText').textContent = st.connected ? '已连接模拟器' : busy ? '连接中' : '未连接';
-    $('resText').textContent = st.connected ? `${st.region[0]} × ${st.region[1]} · 端口 ${st.port}` : '尚未连接模拟器';
-    $('resBadge').textContent = st.connected ? `${st.region[0]}×${st.region[1]}` : '—';
+    const devReg = (st.device_region && st.device_region[0]) ? st.device_region : st.region;
+    const scaled = st.connected && devReg && st.region && (devReg[0] !== st.region[0] || devReg[1] !== st.region[1]);
+    $('resText').textContent = st.connected ? `${devReg[0]} × ${devReg[1]} · 端口 ${st.port}` : '尚未连接模拟器';
+    $('resBadge').textContent = st.connected ? `${devReg[0]}×${devReg[1]}` : '—';
+    $('resBadge').title = scaled ? `模拟器分辨率 ${devReg[0]}×${devReg[1]}，识别缩放画面 ${st.region[0]}×${st.region[1]}` : '';
     $('fpsBadge').textContent = st.fps ? `${st.fps.toFixed(0)} fps` : '— fps';
     const bBadge = $('backendBadge');
     if (st.backend) {
@@ -419,7 +422,12 @@
         if (r.cancelled) { toast('已取消连接', 'info'); return; }
         throw new Error(r.error || '连接失败');
       }
-      toast(`连接成功：${r.resolution[0]} × ${r.resolution[1]}`, 'ok');
+      const res = r.resolution || [0, 0];
+      const cap = r.capture_resolution || res;
+      const msg = (cap[0] && (cap[0] !== res[0] || cap[1] !== res[1]))
+        ? `连接成功：${res[0]} × ${res[1]}（识别缩放 ${cap[0]}×${cap[1]}）`
+        : `连接成功：${res[0]} × ${res[1]}`;
+      toast(msg, 'ok');
     } catch (e) {
       toast('连接失败：' + e.message, 'bad', 7000);
     } finally {

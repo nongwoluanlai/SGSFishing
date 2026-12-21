@@ -282,8 +282,12 @@ class FishingApp:
         if self.session.error:
             return {'ok': False, 'error': self.session.error}
         region = self.settings.get('region') or (None, None)
-        self.log(f'连接成功，画面 {region[0]}x{region[1]}')
-        return {'ok': True, 'resolution': region}
+        dev_res = (self.cap.device_resolution if self.cap is not None and self.cap.device_resolution else region)
+        if dev_res and region and tuple(dev_res) != tuple(region):
+            self.log(f'连接成功，模拟器 {dev_res[0]}x{dev_res[1]}（识别画面 {region[0]}x{region[1]}）')
+        else:
+            self.log(f'连接成功，画面 {region[0]}x{region[1]}')
+        return {'ok': True, 'resolution': list(dev_res), 'capture_resolution': list(region)}
 
     def scan_emulators(self):
         items = discover_emulators()
@@ -310,7 +314,10 @@ class FishingApp:
                 'port': self.settings.get('port'), 'connected': self.fish is not None and self.settings.get('region') is not None,
                 'backend': self.cap.backend_label if self.cap is not None else '',
                 'perf_mode': bool(self.settings.get('perf_mode', False)),
-                'region': list(self.settings.get('region') or (0, 0)), 'preview': self.fish is not None,
+                'region': list(self.settings.get('region') or (0, 0)),
+                'device_region': list((self.cap.device_resolution if self.cap is not None and self.cap.device_resolution else None)
+                                      or self.settings.get('region') or (0, 0)),
+                'preview': self.fish is not None,
                 'tension': None, 'burst': None, 'pred': None, 'clicks': 0, 'fps': 0.0,
                 'fishing': False, 'kill': False, 'pointer': None, 'marker': None,
                 'ceiling': 0.0, 'burst_force': float(self.settings.get('burst_force', 0.8)),
