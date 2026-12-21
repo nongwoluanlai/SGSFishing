@@ -86,8 +86,8 @@ def run(argv):
         app.close()
         return 0
 
-    window = webview.create_window(f'{APP_NAME} V{APP_VERSION} ({APP_DATE})', app.url, width=1120, height=780,
-                                   min_size=(940, 640), background_color='#0b0f17', text_select=True)
+    window = webview.create_window(f'{APP_NAME} V{APP_VERSION} ({APP_DATE})', app.url, width=1160, height=820,
+                                   min_size=(920, 640), background_color='#f5f5f7', text_select=True)
     force_close = threading.Event()
 
     def _destroy_window():

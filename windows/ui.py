@@ -204,7 +204,7 @@ class FishingApp:
         self._fps = (time.perf_counter(), 0, 0.0)
         self._log_file = open(log_file, 'a', encoding='utf-8') if log_file else None
         data, _ = config.read()
-        if data and data.get('load_save'):
+        if data and data.get('load_save', True):
             self.settings = data
 
     # ---------- 日志 ----------
@@ -453,13 +453,14 @@ class FishingApp:
         self.log('已读取配置文件')
         return {'ok': True, 'settings': copy.deepcopy(data)}
 
-    def save_settings_file(self, settings):
+    def save_settings_file(self, settings, silent=False):
         self.settings = config.sanitize(dict(self.settings, **(settings or {})))
         try:
             path = config.write(self.settings)
         except Exception as e:  # noqa: BLE001
             return {'ok': False, 'error': str(e)}
-        self.log(f'配置已保存：{path}')
+        if not silent:
+            self.log(f'配置已保存：{path}')
         return {'ok': True, 'path': path}
 
     def reset_settings(self):
@@ -631,7 +632,7 @@ class FishingApp:
                 elif path == '/api/settings':
                     self._send(200, app.update_settings(body.get('settings') or {}))
                 elif path == '/api/settings/save':
-                    self._send(200, app.save_settings_file(body.get('settings')))
+                    self._send(200, app.save_settings_file(body.get('settings'), silent=bool(body.get('silent'))))
                 elif path == '/api/settings/load':
                     self._send(200, app.load_settings_file())
                 elif path == '/api/settings/defaults':

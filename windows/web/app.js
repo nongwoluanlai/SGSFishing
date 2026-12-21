@@ -1,4 +1,4 @@
-/* 三国杀钓鱼助手 —— 前端逻辑（无框架，轮询本地 HTTP 接口） */
+/* 三国杀钓鱼助手 —— 极简浅色前端逻辑（无框架，自动持久化配置） */
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -18,17 +18,14 @@
   }
 
   // ---------- 小工具 ----------
-  let toastSeq = 0;
-  function toast(text, kind = 'info', ms = 3200) {
+  function toast(text, kind = 'info', ms = 3000) {
     const el = document.createElement('div');
     el.className = 'toast ' + kind;
-    const icon = kind === 'ok' ? 'i-check' : kind === 'bad' ? 'i-alert' : kind === 'warn' ? 'i-alert' : 'i-info';
+    const icon = kind === 'ok' ? 'i-check' : (kind === 'bad' || kind === 'warn') ? 'i-alert' : 'i-info';
     el.innerHTML = `<svg class="ic"><use href="#${icon}"/></svg><div></div>`;
     el.lastElementChild.textContent = text;
     $('toasts').appendChild(el);
-    const id = ++toastSeq;
-    setTimeout(() => { if (el.parentNode) { el.classList.add('out'); setTimeout(() => el.remove(), 220); } }, ms);
-    return id;
+    setTimeout(() => { if (el.parentNode) { el.classList.add('out'); setTimeout(() => el.remove(), 180); } }, ms);
   }
   function ask(title, body, okText = '确定') {
     return new Promise((resolve) => {
@@ -47,13 +44,17 @@
   // ---------- 状态 ----------
   const S = {
     meta: null, settings: null, savedSettings: null, saved: '', dirty: false, locked: false,
-    last: null, logs: [], logStart: 0, nextLog: 0, phaseSince: Date.now(), lastPhase: '',
-    clicks: 0, clickT: performance.now(), rate: 0, previewSeen: false, timers: {},
+    activeGroup: 'connect', emulators: [], last: null, logs: [], nextLog: 0,
+    phaseSince: Date.now(), lastPhase: '', clicks: 0, clickT: performance.now(), rate: 0,
+    previewFolded: false, timers: {},
   };
-  const PHASES = [['prepare', '准备'], ['cast', '抛竿'], ['wait_bite', '等待咬钩'], ['hook', '提竿'], ['fight', '遛鱼'], ['result', '结算']];
+  const PHASES = [['prepare', '准备'], ['cast', '抛竿'], ['wait_bite', '咬钩'], ['hook', '提竿'], ['fight', '遛鱼'], ['result', '结算']];
   const STATUS = {
     idle: ['就绪', ''], connecting: ['连接中…', 'connecting'], running: ['运行中', 'running'], stopping: ['停止中…', 'connecting'],
-    preview: ['画面预览', 'running'], finished: ['已结束', 'finished'], error: ['出错', 'error'],
+    preview: ['预览中', 'running'], finished: ['已结束', 'finished'], error: ['出错', 'error'],
+  };
+  const MODE_NAMES = {
+    auto: '自动择优', mumu_ipc: 'MuMu 直采', ldplayer: '雷电直采', window: '窗口直采', scrcpy: 'scrcpy',
   };
 
   function classify(m) {
@@ -65,11 +66,13 @@
     return '';
   }
 
+  // ---------- 轮询 ----------
   async function pollState() {
     try {
       const st = await call('/api/state');
-      S.last = st; render(st);
-    } catch (e) { /* 服务暂不可用时静默重试 */ }
+      S.last = st;
+      render(st);
+    } catch (e) { /* 静默重试 */ }
   }
 
   async function pollLogs() {
@@ -99,12 +102,11 @@
   }
 
   function render(st) {
-    // 状态条
     const [txt, cls] = STATUS[st.status] || [st.status, ''];
-    const pill = $('statusPill');
-    pill.className = 'status-pill ' + cls;
+    $('statusPill').className = 'status-pill ' + cls;
     $('statusText').textContent = txt;
     $('statusMessage').textContent = st.message || '';
+
     const busy = ['connecting', 'running', 'stopping'].includes(st.status);
     S.locked = busy;
     $('btnStart').classList.toggle('hidden', busy);
@@ -112,19 +114,22 @@
     const stopLabel = st.status === 'preview' ? '停止预览' : '停止';
     if ($('btnStopText').textContent !== stopLabel) $('btnStopText').textContent = stopLabel;
     $('btnTest').disabled = busy || st.status === 'preview';
-    document.body.classList.toggle('locked', busy);
+    $('quickPanel').classList.toggle('locked', busy);
     $('settingsForm').classList.toggle('locked', busy);
 
-    // 连接信息
-    const conn = $('conn');
-    conn.classList.toggle('live', !!st.connected);
-    $('connText').textContent = st.connected ? '已连接模拟器' : busy ? '连接中' : '未连接';
+    // 连接信息（显示模拟器真实分辨率，缩放信息放 tooltip）
     const devReg = (st.device_region && st.device_region[0]) ? st.device_region : st.region;
     const scaled = st.connected && devReg && st.region && (devReg[0] !== st.region[0] || devReg[1] !== st.region[1]);
-    $('resText').textContent = st.connected ? `${devReg[0]} × ${devReg[1]} · 端口 ${st.port}` : '尚未连接模拟器';
+    $('resText').textContent = st.connected ? `${devReg[0]}×${devReg[1]} · 端口 ${st.port}` : (busy ? '正在连接…' : '未连接模拟器');
     $('resBadge').textContent = st.connected ? `${devReg[0]}×${devReg[1]}` : '—';
-    $('resBadge').title = scaled ? `模拟器分辨率 ${devReg[0]}×${devReg[1]}，识别缩放画面 ${st.region[0]}×${st.region[1]}` : '';
-    $('fpsBadge').textContent = st.fps ? `${st.fps.toFixed(0)} fps` : '— fps';
+    $('resBadge').title = scaled ? `模拟器 ${devReg[0]}×${devReg[1]}，识别缩放 ${st.region[0]}×${st.region[1]}` : '';
+    const fpsEl = $('fpsBadge');
+    if (st.connected && st.fps) {
+      fpsEl.textContent = `${st.fps.toFixed(0)} fps`;
+      fpsEl.classList.remove('hidden');
+    } else {
+      fpsEl.classList.add('hidden');
+    }
     const bBadge = $('backendBadge');
     if (st.backend) {
       bBadge.textContent = st.backend;
@@ -138,118 +143,183 @@
     const hasPreview = !!st.preview && !perfPaused;
     $('previewEmpty').classList.toggle('hidden', hasPreview);
     $('previewImg').classList.toggle('hidden', !hasPreview);
-    if (perfPaused) {
-      $('previewEmpty').children[1].textContent = '省电模式：钓鱼期间已暂停画面预览以降低 CPU 占用';
-    } else {
-      $('previewEmpty').children[1].textContent = '点击「测试连接」或「开始钓鱼」后显示模拟器画面';
-    }
-    if (hasPreview && !S.previewSeen) { S.previewSeen = true; }
-    if (!hasPreview) S.previewSeen = false;
+    $('previewEmpty').children[1].textContent = perfPaused
+      ? '省电模式：钓鱼期间已暂停画面预览以降低 CPU 占用'
+      : '点击「测试连接」或「开始钓鱼」后显示模拟器画面';
 
-    // 画面标签
     const tags = [];
     if (st.fishing) tags.push(['遛鱼中', 'on']);
     if (st.kill) tags.push(['斩杀界面', 'bad on']);
     if (st.pointer !== null) tags.push(['提竿量条', 'warn on']);
     $('previewTags').innerHTML = tags.map(([t, c]) => `<span class="ptag ${c}">${t}</span>`).join('');
 
-    // 张力仪表
+    // 线性张力进度条
     const hasTension = st.tension !== null && st.tension !== undefined;
     const v = hasTension ? Math.max(0, Math.min(1, st.tension)) : 0;
-    const fill = $('gaugeFill');
-    fill.style.strokeDashoffset = (314.16 * (1 - v)).toFixed(2);
     const ceiling = st.ceiling || 0.85;
-    fill.classList.toggle('bad', v >= 0.9);
-    fill.classList.toggle('warn', v >= ceiling - 0.05 && v < 0.9);
-    const deg = (x) => ((x - 0.5) * 180).toFixed(1);          // 刻度/指针以“正上方 = 0.5”为基准
-    $('needle').style.transform = `rotate(${deg(v)}deg)`;
-    $('needle').style.opacity = hasTension ? '1' : '0';
+    const burstAt = st.marker || st.burst_force || 0.80;
     $('tensionValue').textContent = hasTension ? fmt(v) : '—';
-    const burstAt = (st.marker || st.burst_force || 0.8);
-    $('tickCeiling').setAttribute('transform', `rotate(${deg(ceiling)} 130 140)`);
-    $('tickBurst').setAttribute('transform', `rotate(${deg(burstAt)} 130 140)`);
+    const fill = $('tensionFill');
+    fill.style.width = `${(v * 100).toFixed(1)}%`;
+    fill.classList.toggle('bad', v >= 0.90);
+    fill.classList.toggle('warn', v >= ceiling - 0.05 && v < 0.90);
+    $('tickCeiling').style.left = `${(Math.min(0.99, ceiling) * 100).toFixed(1)}%`;
+    $('tickBurst').style.left = `${(Math.min(0.99, burstAt) * 100).toFixed(1)}%`;
     $('markerCeiling').textContent = fmt(ceiling);
     $('markerBurst').textContent = fmt(burstAt);
     $('predValue').textContent = st.pred === null ? '—' : fmt(st.pred);
     $('clickValue').textContent = st.clicks || '—';
 
-    // 点击速率（客户端按点击数差分）
     const now = performance.now();
     if (st.clicks !== undefined && st.clicks !== S.clicks) {
       const dt = (now - S.clickT) / 1000;
       if (dt > 0.05) S.rate = (st.clicks - S.clicks) / dt;
       S.clicks = st.clicks; S.clickT = now;
     }
-    $('rateValue').textContent = S.rate > 0.5 ? `${S.rate.toFixed(1)} 次/秒` : '—';
+    $('rateValue').textContent = S.rate > 0.5 ? `${S.rate.toFixed(1)}/s` : '—';
 
     const burst = st.burst === null || st.burst === undefined ? null : Math.max(0, Math.min(1, st.burst));
     $('burstBar').style.width = burst === null ? '0%' : `${Math.round(burst * 100)}%`;
     $('burstValue').textContent = burst === null ? '—' : `${Math.round(burst * 100)}%`;
-    const calib = $('calibBadge');
-    calib.textContent = st.calibrated ? '模型已标定' : '模型未标定';
-    calib.className = 'badge ' + (st.calibrated ? 'ok' : 'warn');
 
-    // 统计
+    // 战绩与模型参数
     $('statCasts').textContent = st.casts;
     $('statCaught').textContent = st.caught;
     $('statBroke').textContent = st.broke;
     $('statMissed').textContent = st.missed;
-    $('statCeiling').textContent = fmt(ceiling);
     $('statG').textContent = st.model.g ? st.model.g.toFixed(3) : '—';
     $('statD').textContent = st.model.d ? st.model.d.toFixed(2) + '/s' : '—';
     $('statL').textContent = st.model.L ? (st.model.L * 1000).toFixed(0) + 'ms' : '—';
+    const calib = $('calibBadge');
+    calib.textContent = st.calibrated ? '已标定' : '未标定';
+    calib.className = 'calib-txt ' + (st.calibrated ? 'ok' : 'warn');
 
-    // 阶段
+    // 六步流程
     const phaseKey = Array.isArray(st.phase) ? st.phase[0] : (st.phase && st.phase.key) || 'idle';
     const key = phaseKey === 'kill' ? 'result' : phaseKey;
     if (phaseKey !== S.lastPhase) { S.lastPhase = phaseKey; S.phaseSince = Date.now(); }
     const idx = PHASES.findIndex(([k]) => k === key);
-    $('stepper').innerHTML = PHASES.map(([k, label], i) =>
-      `<div class="step ${st.status === 'running' && i === idx ? 'active' : st.status === 'running' && i < idx ? 'done' : ''}"><i></i>${label}</div>`).join('');
+    $('stepper').innerHTML = PHASES.map(([k, label], i) => {
+      const stateCls = st.status === 'running' ? (i === idx ? 'active' : i < idx ? 'done' : '') : '';
+      return (i > 0 ? '<span class="step-sep">·</span>' : '') + `<span class="step ${stateCls}">${label}</span>`;
+    }).join('');
     const phaseText = Array.isArray(st.phase) ? st.phase[1] : (st.phase && st.phase.text) || '';
-    $('phaseTitle').textContent = st.status === 'running' ? (phaseKey === 'kill' ? '斩杀' : phaseText) : (STATUS[st.status] || [st.status])[0];
+    $('phaseTitle').textContent = st.status === 'running' ? (phaseKey === 'kill' ? '斩杀中' : phaseText) : txt;
     const secs = st.status === 'running' ? Math.floor((Date.now() - S.phaseSince) / 1000) : 0;
-    $('phaseTime').textContent = st.status === 'running' ? `本阶段 ${secs}s` : '';
+    $('phaseTime').textContent = st.status === 'running' ? `${secs}s` : '';
   }
 
   async function refreshPreview() {
     const st = S.last;
-    if (!st || !st.preview || (st.perf_mode && st.status === 'running')) return;
+    if (S.previewFolded || !st || !st.preview || (st.perf_mode && st.status === 'running')) return;
     $('previewImg').src = '/api/preview.jpg?t=' + encodeURIComponent(TOKEN) + '&ts=' + Date.now();
   }
 
-  // ---------- 设置 ----------
+  // ---------- 首页快捷控件与自动持久化 ----------
+  function syncQuickControls() {
+    if (!S.settings) return;
+    const ceil = Number(S.settings.progress_tracking ?? 0.85);
+    $('quickCeiling').value = ceil;
+    $('quickCeilingVal').textContent = ceil.toFixed(2);
+    $('quickAutoTune').classList.toggle('on', !!S.settings.auto_tune);
+    $('quickBurstAny').classList.toggle('on', S.settings.burst_any_tension !== false);
+    $('quickPortText').textContent = `端口 ${S.settings.port} · ${MODE_NAMES[S.settings.capture_mode] || S.settings.capture_mode}`;
+    renderEmuSelect();
+  }
+
+  function renderEmuSelect() {
+    const sel = $('emuSelect');
+    if (!sel || !S.settings) return;
+    const curPort = Number(S.settings.port);
+    const curMode = S.settings.capture_mode || 'auto';
+    const opts = [];
+    let matchedIdx = -1;
+    S.emulators.forEach((it, idx) => {
+      const label = `${it.type_label} #${it.index} · ${it.name}${it.resolution ? ' (' + it.resolution + ')' : ''} [${it.port}]`;
+      opts.push(`<option value="emu:${idx}">${esc(label)}</option>`);
+      if (Number(it.port) === curPort && (curMode === it.capture_mode || curMode === 'auto')) matchedIdx = idx;
+    });
+    const curLabel = `当前配置 · 端口 ${curPort}（${MODE_NAMES[curMode] || curMode}）`;
+    opts.push(`<option value="custom">${esc(curLabel)}</option>`);
+    sel.innerHTML = opts.join('');
+    sel.value = matchedIdx >= 0 ? `emu:${matchedIdx}` : 'custom';
+  }
+
+  let _autoSaveTimer = null;
+  function autoSaveSettings() {
+    clearTimeout(_autoSaveTimer);
+    _autoSaveTimer = setTimeout(async () => {
+      try {
+        const r = await call('/api/settings/save', { settings: S.settings, silent: true });
+        if (r && r.ok) {
+          S.saved = JSON.stringify(S.settings);
+          S.savedSettings = JSON.parse(JSON.stringify(S.settings));
+          updateDirty();
+        }
+      } catch (e) { /* ignore */ }
+    }, 180);
+  }
+
+  async function scanEmulators(silent = false) {
+    const btn = $('btnScanEmu');
+    try {
+      if (btn) btn.disabled = true;
+      const r = await call('/api/emulators');
+      S.emulators = (r && r.emulators) || [];
+      renderEmuSelect();
+      if (!silent) {
+        if (!S.emulators.length) {
+          toast('未检测到运行中的 MuMu 或雷电模拟器', 'warn');
+        } else {
+          toast(`扫描到 ${S.emulators.length} 个模拟器，请在下拉框选择`, 'ok');
+          // 如果只扫到 1 个且当前还在默认端口 7555，自动选中并记住
+          if (S.emulators.length === 1 && Number(S.settings.port) === 7555) {
+            const it = S.emulators[0];
+            setVal('port', it.port);
+            setVal('capture_mode', it.capture_mode);
+            autoSaveSettings();
+          }
+        }
+      }
+    } catch (e) {
+      if (!silent) toast('扫描模拟器失败：' + e.message, 'bad');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ---------- 设置弹窗 ----------
   function renderSettings() {
     const meta = S.meta;
     const byGroup = {};
     for (const f of meta.fields) (byGroup[f.group] = byGroup[f.group] || []).push(f);
-    const root = $('settingsForm');
-    root.innerHTML = '';
+    const nav = $('settingsNav');
+    const body = $('settingsForm');
+    nav.innerHTML = '';
+    body.innerHTML = '';
+
     for (const [gid, gtitle] of meta.groups) {
       const fields = byGroup[gid] || [];
       if (!fields.length) continue;
-      const card = document.createElement('div');
-      card.className = 'group';
-      if (gid === 'connect') {
-        card.innerHTML = `<div class="card-head"><div class="card-title">${esc(gtitle)}</div><button type="button" class="btn ghost sm" id="btnScanEmu"><svg class="ic"><use href="#i-link"/></svg>扫描模拟器</button></div><div class="emu-list hidden" id="emuList"></div>`;
-        card.querySelector('#btnScanEmu').onclick = doScanEmulators;
-      } else {
-        card.innerHTML = `<div class="card-head"><div class="card-title">${esc(gtitle)}</div></div>`;
-      }
-      for (const f of fields) card.appendChild(fieldEl(f));
-      if (gid === 'advanced') {
-        const det = document.createElement('details');
-        det.className = 'adv';
-        det.innerHTML = `<summary><span>高级参数<span class="sub">清除缓存、鱼饵切换、识别区域与点击位置，仅适配 16:9 的 800x450</span></span><svg class="ic"><use href="#i-down"/></svg></summary>`;
-        det.appendChild(card);
-        root.appendChild(det);
-      } else {
-        const wrap = document.createElement('div');
-        wrap.className = 'card';
-        wrap.appendChild(card);
-        root.appendChild(wrap);
-      }
+
+      const nb = document.createElement('button');
+      nb.type = 'button';
+      nb.className = 'snav-item' + (S.activeGroup === gid ? ' active' : '');
+      nb.textContent = gtitle;
+      nb.onclick = () => {
+        S.activeGroup = gid;
+        nav.querySelectorAll('.snav-item').forEach((x) => x.classList.toggle('active', x === nb));
+        body.querySelectorAll('.group-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.group !== gid));
+      };
+      nav.appendChild(nb);
+
+      const pane = document.createElement('div');
+      pane.className = 'group-pane' + (S.activeGroup === gid ? '' : ' hidden');
+      pane.dataset.group = gid;
+      for (const f of fields) pane.appendChild(fieldEl(f));
+      body.appendChild(pane);
     }
+    syncQuickControls();
     updateDirty();
   }
 
@@ -266,6 +336,7 @@
     name.textContent = f.label;
     label.appendChild(name);
     top.appendChild(label);
+
     const ctl = document.createElement('div');
     ctl.className = 'field-control';
     const val = S.settings[f.key];
@@ -308,6 +379,7 @@
     syncField(row);
     return row;
   }
+
   function numEl(f, val, onCommit) {
     const el = document.createElement('input');
     el.type = 'number'; el.className = 'num'; el.min = f.min; el.max = f.max; el.step = f.step;
@@ -319,17 +391,23 @@
       el.value = fmtNum(f, x);
       onCommit(x);
     };
-    el.onchange = commit; el.onkeydown = (e) => { if (e.key === 'Enter') el.blur(); };
+    el.onchange = commit;
+    el.onkeydown = (e) => { if (e.key === 'Enter') el.blur(); };
     return el;
   }
+
   const fmtNum = (f, v) => (Number.isInteger(f.step) ? String(Math.round(v)) : String(+v.toFixed(4)));
+
   function setVal(key, v) {
     S.settings[key] = v;
     document.querySelectorAll(`.field[data-key="${key}"]`).forEach(syncField);
+    syncQuickControls();
     updateDirty();
   }
+
   function syncField(row) {
     const f = S.meta.fields.find((x) => x.key === row.dataset.key);
+    if (!f) return;
     const v = S.settings[f.key];
     const ctl = row.querySelector('.field-control');
     if (f.type === 'select') {
@@ -343,10 +421,10 @@
       if (range) range.value = v;
       ctl.querySelector('.num').value = fmtNum(f, v);
     }
-    ctl.querySelectorAll('.num, .switch, .sel').forEach((el) => el.classList.toggle('dirty', JSON.stringify(v) !== JSON.stringify(S.savedSettings[f.key])));
-    const r = ctl.querySelector('input[type=range]');
-    if (r) r.classList.toggle('dirty', JSON.stringify(v) !== JSON.stringify(S.savedSettings[f.key]));
+    const changed = JSON.stringify(v) !== JSON.stringify(S.savedSettings[f.key]);
+    ctl.querySelectorAll('.num, .switch, .sel').forEach((el) => el.classList.toggle('dirty', changed));
   }
+
   function updateDirty() {
     const dirty = JSON.stringify(S.settings) !== S.saved;
     S.dirty = dirty;
@@ -356,9 +434,11 @@
 
   async function loadSettingsFromServer(silent) {
     const r = await call('/api/settings');
-    S.meta = r.meta; S.settings = r.settings; S.savedSettings = JSON.parse(JSON.stringify(r.settings));
+    S.meta = r.meta;
+    S.settings = r.settings;
+    S.savedSettings = JSON.parse(JSON.stringify(r.settings));
     S.saved = JSON.stringify(r.settings);
-    $('configPath').textContent = r.path + (r.exists ? '' : '（文件还不存在，保存时创建）');
+    $('configPath').textContent = r.path + (r.exists ? '' : '（保存时自动创建）');
     $('configPath').title = r.path;
     if (!silent) toast('已读取配置', 'ok');
     renderSettings();
@@ -367,24 +447,17 @@
   // ---------- 使用说明 ----------
   async function renderManual() {
     const m = await call('/api/manual');
-    $('manualSub').textContent = `版本 ${m.version}${m.date ? ' · ' + m.date : ''} · 自动提竿 · 预测式张力控制 · 自动调参`;
+    $('manualSub').textContent = `版本 V${m.version}${m.date ? ' · ' + m.date : ''}`;
     const root = $('manualBody');
     root.innerHTML = m.sections.map((sec) => {
       let inner = `<h3><svg class="ic"><use href="#${sec.icon}"/></svg>${esc(sec.title)}</h3>`;
       if (sec.flow) inner += `<div class="flow">${sec.flow.map((s) => `<span>${esc(s)}</span>`).join('<em>→</em>')}</div>`;
-      if (sec.paragraphs) inner += sec.paragraphs.map((p) => `<p class="muted">${esc(p)}</p>`).join('');
-      if (sec.items) inner += `<ol>${sec.items.map(([t, d]) => `<li><b>${esc(t)}</b> ${esc(d)}</li>`).join('')}</ol>`;
-      if (sec.faq) inner += sec.faq.map(([q, a]) => `<h4>${esc(q)}</h4><p class="muted">${esc(a)}</p>`).join('');
+      if (sec.paragraphs) inner += sec.paragraphs.map((p) => `<p>${esc(p)}</p>`).join('');
+      if (sec.items) inner += `<ol>${sec.items.map(([t, d]) => `<li><b>${esc(t)}</b>：${esc(d)}</li>`).join('')}</ol>`;
+      if (sec.faq) inner += sec.faq.map(([q, a]) => `<h4>${esc(q)}</h4><p>${esc(a)}</p>`).join('');
       return `<div class="card">${inner}</div>`;
     }).join('');
-    if (S.meta) {
-      const rows = S.meta.fields.filter((f) => f.group !== 'advanced').map((f) => `<li><b>${esc(f.label)}</b> 默认 <span class="kbd">${f.type === 'bool' ? (f.default ? '开' : '关') : Array.isArray(f.default) ? f.default.join(', ') : f.default}</span>${f.help ? '　' + esc(f.help) : ''}</li>`).join('');
-      const sec = document.createElement('div');
-      sec.className = 'card';
-      sec.innerHTML = `<h3><svg class="ic"><use href="#i-sliders"/></svg>参数速查</h3><ol>${rows}</ol>`;
-      root.insertBefore(sec, root.children[1] || null);
-    }
-    $('version').textContent = `V${m.version}${m.date ? ' · ' + m.date : ''}`;
+    $('version').textContent = `V${m.version}`;
   }
 
   // ---------- 操作 ----------
@@ -396,6 +469,8 @@
         if (!ok) return;
       }
       $('btnStart').disabled = true;
+      await call('/api/settings/save', { settings, silent: true }).catch(() => {});
+      S.saved = JSON.stringify(settings); S.savedSettings = JSON.parse(JSON.stringify(settings)); updateDirty();
       const r = await call('/api/start', { settings });
       if (!r.ok) throw new Error(r.error || '启动失败');
       S.rate = 0; S.clicks = 0;
@@ -406,6 +481,7 @@
       $('btnStart').disabled = false;
     }
   }
+
   async function doStop() {
     try {
       $('btnStop').disabled = true;
@@ -414,10 +490,14 @@
     } catch (e) { toast('停止失败：' + e.message, 'bad'); }
     finally { $('btnStop').disabled = false; }
   }
+
   async function doTest() {
     try {
       $('btnTest').disabled = true;
-      const r = await call('/api/test', { settings: JSON.parse(JSON.stringify(S.settings)) });
+      const settings = JSON.parse(JSON.stringify(S.settings));
+      await call('/api/settings/save', { settings, silent: true }).catch(() => {});
+      S.saved = JSON.stringify(settings); S.savedSettings = JSON.parse(JSON.stringify(settings)); updateDirty();
+      const r = await call('/api/test', { settings });
       if (!r.ok) {
         if (r.cancelled) { toast('已取消连接', 'info'); return; }
         throw new Error(r.error || '连接失败');
@@ -436,31 +516,42 @@
       }
     }
   }
+
   async function doSave() {
     try {
       const r = await call('/api/settings/save', { settings: S.settings });
       if (!r.ok) throw new Error(r.error || '保存失败');
-      S.saved = JSON.stringify(S.settings); S.savedSettings = JSON.parse(JSON.stringify(S.settings)); updateDirty();
-      toast('配置已保存', 'ok');
+      S.saved = JSON.stringify(S.settings);
+      S.savedSettings = JSON.parse(JSON.stringify(S.settings));
+      updateDirty();
+      $('settingsModal').classList.add('hidden');
+      toast('配置已保存，下次打开将自动记住', 'ok');
     } catch (e) { toast('保存失败：' + e.message, 'bad'); }
   }
+
   async function doLoad() {
     try {
       $('btnLoad').disabled = true;
       const r = await call('/api/settings/load', {});
       if (!r.ok) throw new Error(r.error || '读取失败');
-      S.settings = r.settings; S.saved = JSON.stringify(r.settings); S.savedSettings = JSON.parse(JSON.stringify(r.settings));
+      S.settings = r.settings;
+      S.saved = JSON.stringify(r.settings);
+      S.savedSettings = JSON.parse(JSON.stringify(r.settings));
       renderSettings();
       toast('已读取配置文件', 'ok');
     } catch (e) { toast('读取失败：' + e.message, 'bad'); }
     finally { $('btnLoad').disabled = false; }
   }
+
   async function doReset() {
-    if (!(await ask('恢复默认参数', '把所有参数恢复为默认值（不会立即写入配置文件）。', '恢复默认'))) return;
+    if (!(await ask('恢复默认参数', '把所有参数恢复为默认值（可再点保存配置写入文件）。', '恢复默认'))) return;
     const r = await call('/api/settings/defaults', {});
-    S.settings = r.settings; renderSettings(); updateDirty();
+    S.settings = r.settings;
+    renderSettings();
+    updateDirty();
     toast('已恢复默认参数', 'ok');
   }
+
   async function doQuit() {
     if (S.last && ['connecting', 'running', 'stopping', 'preview'].includes(S.last.status)) {
       if (!(await ask('退出程序', '正在运行中，确定要停止并退出吗？', '退出'))) return;
@@ -472,52 +563,61 @@
     try { await call('/api/quit', {}); } catch (e) { /* 服务已关闭 */ }
   }
 
-  // ---------- 一键扫描模拟器 ----------
-  async function doScanEmulators() {
-    const btn = $('btnScanEmu');
-    const box = $('emuList');
-    if (!btn || !box) return;
-    try {
-      btn.disabled = true;
-      const r = await call('/api/emulators');
-      const list = (r && r.emulators) || [];
-      box.classList.remove('hidden');
-      if (!list.length) {
-        box.innerHTML = '<div class="emu-empty">未检测到正在运行的 MuMu 或雷电模拟器（请先启动模拟器并开启 ADB）</div>';
-        toast('未检测到运行中的 MuMu / 雷电模拟器', 'warn');
-        return;
-      }
-      box.innerHTML = list.map((it, idx) =>
-        `<button type="button" class="emu-item" data-idx="${idx}"><span class="emu-tag">${esc(it.type_label)}</span><span class="emu-name">${esc(it.name)}</span><span class="emu-meta">端口 ${it.port}${it.resolution ? ' · ' + esc(it.resolution) : ''}</span></button>`
-      ).join('');
-      box.querySelectorAll('.emu-item').forEach((el) => {
-        el.onclick = () => {
-          const it = list[Number(el.dataset.idx)];
-          if (!it) return;
-          setVal('port', it.port);
-          setVal('capture_mode', it.capture_mode);
-          toast(`已选择 ${it.type_label}（${it.name}，端口 ${it.port}）`, 'ok');
-        };
-      });
-      toast(`检测到 ${list.length} 个运行中的模拟器，点击即可自动填入`, 'ok');
-    } catch (e) {
-      toast('扫描模拟器失败：' + e.message, 'bad');
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
   // ---------- 初始化 ----------
   async function init() {
-    const showPage = (name) => {
-      document.querySelectorAll('.nav-item').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
-      document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + name));
+    // 弹窗打开 / 关闭
+    const settingsModal = $('settingsModal');
+    const manualModal = $('manualModal');
+    $('btnOpenSettings').onclick = () => settingsModal.classList.remove('hidden');
+    $('btnOpenManual').onclick = () => manualModal.classList.remove('hidden');
+    document.querySelectorAll('.close-settings').forEach((b) => b.onclick = () => settingsModal.classList.add('hidden'));
+    document.querySelectorAll('.close-manual').forEach((b) => b.onclick = () => manualModal.classList.add('hidden'));
+    settingsModal.onclick = (e) => { if (e.target === settingsModal) settingsModal.classList.add('hidden'); };
+    manualModal.onclick = (e) => { if (e.target === manualModal) manualModal.classList.add('hidden'); };
+
+    // 首页快捷配置事件（改动后自动保存）
+    $('emuSelect').onchange = () => {
+      const val = $('emuSelect').value;
+      if (val.startsWith('emu:')) {
+        const it = S.emulators[Number(val.slice(4))];
+        if (it) {
+          setVal('port', it.port);
+          setVal('capture_mode', it.capture_mode);
+          autoSaveSettings();
+          toast(`已选择 ${it.type_label}（${it.name}，端口 ${it.port}）`, 'ok');
+        }
+      }
     };
-    document.querySelectorAll('.nav-item').forEach((b) => b.onclick = () => { location.hash = b.dataset.page; showPage(b.dataset.page); });
-    const initial = (location.hash || '').replace('#', '');
-    if (['dashboard', 'settings', 'manual'].includes(initial)) showPage(initial);
-    $('btnStart').onclick = doStart; $('btnStop').onclick = doStop; $('btnTest').onclick = doTest;
-    $('btnSave').onclick = doSave; $('btnLoad').onclick = doLoad; $('btnReset').onclick = doReset; $('btnQuit').onclick = doQuit;
+    $('btnScanEmu').onclick = () => scanEmulators(false);
+    $('quickCeiling').oninput = () => {
+      const v = parseFloat($('quickCeiling').value);
+      setVal('progress_tracking', v);
+    };
+    $('quickCeiling').onchange = () => autoSaveSettings();
+    $('quickAutoTune').onclick = () => {
+      setVal('auto_tune', !S.settings.auto_tune);
+      autoSaveSettings();
+    };
+    $('quickBurstAny').onclick = () => {
+      setVal('burst_any_tension', !(S.settings.burst_any_tension !== false));
+      autoSaveSettings();
+    };
+
+    // 折叠画面
+    $('btnFoldPreview').onclick = () => {
+      S.previewFolded = !S.previewFolded;
+      $('preview').classList.toggle('hidden', S.previewFolded);
+      $('btnFoldPreview').textContent = S.previewFolded ? '展开' : '收起';
+    };
+
+    // 按钮绑定
+    $('btnStart').onclick = doStart;
+    $('btnStop').onclick = doStop;
+    $('btnTest').onclick = doTest;
+    $('btnSave').onclick = doSave;
+    $('btnLoad').onclick = doLoad;
+    $('btnReset').onclick = doReset;
+    $('btnQuit').onclick = doQuit;
     $('btnOpenDir').onclick = async () => { try { await call('/api/open_config', {}); } catch (e) { toast('无法打开：' + e.message, 'bad'); } };
     $('btnClearLog').onclick = () => { $('log').innerHTML = '<div class="empty">日志已清空</div>'; S.logs = []; };
     $('btnDiag').onclick = async () => {
@@ -530,23 +630,31 @@
     $('btnCopyLog').onclick = async () => {
       const text = S.logs.map(([n, t, m]) => `[${t}] ${m}`).join('\n');
       try { await navigator.clipboard.writeText(text); toast('日志已复制到剪贴板', 'ok'); }
-      catch (e) { const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('日志已复制', 'ok'); }
+      catch (e) {
+        const ta = document.createElement('textarea'); ta.value = text;
+        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        toast('日志已复制', 'ok');
+      }
     };
+
     if (!TOKEN) {
-      $('statusText').textContent = '无法连接到本地服务';
-      $('statusMessage').textContent = '请从程序窗口打开本页面（地址里需要带 t 参数）';
+      $('statusText').textContent = '无法连接';
+      $('statusMessage').textContent = '请从程序窗口打开本页面';
       $('btnStart').disabled = true; $('btnTest').disabled = true; $('btnSave').disabled = true;
       return;
     }
+
     $('log').innerHTML = '<div class="empty">开始运行后，这里会显示脚本日志</div>';
     try {
       await loadSettingsFromServer(true);
       await renderManual();
+      scanEmulators(true);
     } catch (e) {
       toast('加载失败：' + e.message, 'bad', 8000);
       return;
     }
-    await pollState(); await pollLogs();
+    await pollState();
+    await pollLogs();
     S.timers.state = setInterval(pollState, 160);
     S.timers.logs = setInterval(pollLogs, 450);
     S.timers.preview = setInterval(refreshPreview, 130);

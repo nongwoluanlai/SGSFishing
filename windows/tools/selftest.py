@@ -573,9 +573,14 @@ def test_ui_api():
         code, body, _ = _http('POST', '/api/settings', token, {'settings': dict(app.settings, auto_tune=True)})
         code, body, _ = _http('GET', '/api/state', token)
         check('接口：自动调参开启时上限取保存的 adaptive.ceiling', json.loads(body)['ceiling'] == 0.7)
-        code, body, _ = _http('POST', '/api/settings/save', token, {'settings': dict(app.settings, fish_wait=3)})
+        code, body, _ = _http('POST', '/api/settings/save', token, {'settings': dict(app.settings, port=5561, capture_mode='ldplayer', fish_wait=3)})
         saved, _ = config.read(config.config_path())
-        check('接口：保存配置文件', json.loads(body)['ok'] and saved['fish_wait'] == 3)
+        reopened = ui.FishingApp()
+        check('接口：保存配置文件并在重新打开时自动记住配置',
+              json.loads(body)['ok'] and saved['fish_wait'] == 3
+              and reopened.settings['port'] == 5561 and reopened.settings['capture_mode'] == 'ldplayer'
+              and reopened.settings['fish_wait'] == 3)
+        reopened.close()
         code, body, _ = _http('POST', '/api/settings/defaults', token)
         check('接口：恢复默认', json.loads(body)['settings'] == config.default_settings())
         code, body, _ = _http('GET', '/api/manual', token)

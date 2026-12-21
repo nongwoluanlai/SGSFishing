@@ -49,7 +49,7 @@ FIELDS = [
     ('misc', 'perf_mode', '老旧设备省电模式', False, None, None, None,
      '钓鱼运行期间暂停界面实时预览图编码，进一步降低老旧电脑 CPU 占用'),
     ('misc', 'debug', '调试窗口', False, None, None, None, '弹出 OpenCV 实时画面并标出张力识别区域，用于排查识别问题'),
-    ('misc', 'load_save', '启动时自动加载配置', False, None, None, None, '启动时自动读取上一次保存的参数'),
+    ('misc', 'load_save', '启动时自动加载配置', True, None, None, None, '启动时自动读取上一次保存的参数（默认开启，记住上次模拟器与设置）'),
     ('advanced', 'clear_cache', '清除缓存：每几竿重进', 30, 5, 100, 1, '配合「启用清除缓存」：每钓这么多竿退出钓鱼界面再重新进入'),
     ('advanced', 'clear_cache_switch', '启用清除缓存', False, None, None, None, ''),
     ('advanced', 'fish', '抛竿 / 开始钓鱼', [0.8083, 0.8375], 0, 1, 0.0001, '画面上的相对位置 (x, y)，仅适配 16:9 的 800x450'),
