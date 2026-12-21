@@ -227,7 +227,12 @@
       if (!fields.length) continue;
       const card = document.createElement('div');
       card.className = 'group';
-      card.innerHTML = `<div class="card-head"><div class="card-title">${esc(gtitle)}</div></div>`;
+      if (gid === 'connect') {
+        card.innerHTML = `<div class="card-head"><div class="card-title">${esc(gtitle)}</div><button type="button" class="btn ghost sm" id="btnScanEmu"><svg class="ic"><use href="#i-link"/></svg>扫描模拟器</button></div><div class="emu-list hidden" id="emuList"></div>`;
+        card.querySelector('#btnScanEmu').onclick = doScanEmulators;
+      } else {
+        card.innerHTML = `<div class="card-head"><div class="card-title">${esc(gtitle)}</div></div>`;
+      }
       for (const f of fields) card.appendChild(fieldEl(f));
       if (gid === 'advanced') {
         const det = document.createElement('details');
@@ -455,61 +460,38 @@
     try { await call('/api/quit', {}); } catch (e) { /* 服务已关闭 */ }
   }
 
-  // ---------- 启动口令门禁 ----------
-  async function setupGate() {
-    const mask = $('gateMask');
-    const input = $('gateInput');
-    const err = $('gateErr');
-    const card = $('gateCard');
-    $('gateAdLink').onclick = async (e) => {
-      e.preventDefault();
-      try { await call('/api/open_url', {}); }
-      catch (ex) { window.open($('gateAdLink').href, '_blank'); }
-    };
-    const submit = async () => {
-      const code = input.value.trim();
-      if (!code) {
-        err.textContent = '请输入口令';
-        err.classList.remove('hidden');
-        input.focus();
+  // ---------- 一键扫描模拟器 ----------
+  async function doScanEmulators() {
+    const btn = $('btnScanEmu');
+    const box = $('emuList');
+    if (!btn || !box) return;
+    try {
+      btn.disabled = true;
+      const r = await call('/api/emulators');
+      const list = (r && r.emulators) || [];
+      box.classList.remove('hidden');
+      if (!list.length) {
+        box.innerHTML = '<div class="emu-empty">未检测到正在运行的 MuMu 或雷电模拟器（请先启动模拟器并开启 ADB）</div>';
+        toast('未检测到运行中的 MuMu / 雷电模拟器', 'warn');
         return;
       }
-      $('gateSubmit').disabled = true;
-      try {
-        const r = await call('/api/gate/unlock', { code });
-        if (!r.ok) {
-          err.textContent = r.error || '口令不正确';
-          err.classList.remove('hidden');
-          card.classList.remove('shake');
-          void card.offsetWidth;
-          card.classList.add('shake');
-          input.select();
-          input.focus();
-          return;
-        }
-        err.classList.add('hidden');
-        mask.classList.add('hidden');
-        toast('验证成功，欢迎使用乱来版！', 'ok');
-      } catch (ex) {
-        err.textContent = '验证失败：' + ex.message;
-        err.classList.remove('hidden');
-      } finally {
-        $('gateSubmit').disabled = false;
-      }
-    };
-    $('gateSubmit').onclick = submit;
-    input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
-    try {
-      const g = await call('/api/gate');
-      mask.classList.remove('hidden');
-      if (g.unlocked && g.saved_code) {
-        input.value = g.saved_code;
-        setTimeout(() => $('gateSubmit').focus(), 60);
-      } else {
-        setTimeout(() => input.focus(), 60);
-      }
+      box.innerHTML = list.map((it, idx) =>
+        `<button type="button" class="emu-item" data-idx="${idx}"><span class="emu-tag">${esc(it.type_label)}</span><span class="emu-name">${esc(it.name)}</span><span class="emu-meta">端口 ${it.port}${it.resolution ? ' · ' + esc(it.resolution) : ''}</span></button>`
+      ).join('');
+      box.querySelectorAll('.emu-item').forEach((el) => {
+        el.onclick = () => {
+          const it = list[Number(el.dataset.idx)];
+          if (!it) return;
+          setVal('port', it.port);
+          setVal('capture_mode', it.capture_mode);
+          toast(`已选择 ${it.type_label}（${it.name}，端口 ${it.port}）`, 'ok');
+        };
+      });
+      toast(`检测到 ${list.length} 个运行中的模拟器，点击即可自动填入`, 'ok');
     } catch (e) {
-      mask.classList.remove('hidden');
+      toast('扫描模拟器失败：' + e.message, 'bad');
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -546,7 +528,6 @@
     }
     $('log').innerHTML = '<div class="empty">开始运行后，这里会显示脚本日志</div>';
     try {
-      await setupGate();
       await loadSettingsFromServer(true);
       await renderManual();
     } catch (e) {

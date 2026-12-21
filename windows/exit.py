@@ -25,6 +25,8 @@ class EscMonitor:
 
     def _windows_check(self):
         """Windows系统专用检测方法"""
+        if os.name != 'nt':
+            return False
         return ctypes.windll.user32.GetAsyncKeyState(VK_ESCAPE) & KEY_PRESSED != 0
 
     def _monitor(self):

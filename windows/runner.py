@@ -73,8 +73,9 @@ class FishingRunner:
         nominal = float(settings.get('progress_tracking', 0.85))
         self.tuner = AdaptiveCeiling(nominal, adaptive.get('ceiling') if self.auto else None)
         if not self.auto:
-            self.tuner.ceiling = self.tuner.nominal
-        self.ctl = TensionController(ceiling=self.tuner.ceiling)
+            # 关闭自动调参时严格按用户设定的目标张力运行（0.55~0.95），不再被 0.88 截断
+            self.tuner.ceiling = min(max(nominal, AdaptiveCeiling.FLOOR), 0.95)
+        self.ctl = TensionController(ceiling=self.tuner.ceiling, centered=(not self.auto))
         if adaptive:
             self.ctl.load_model(adaptive)
         base_lat = float(getattr(client, 'default_hook_latency', self.DEFAULT_HOOK_LATENCY))
@@ -180,15 +181,16 @@ class FishingRunner:
         last_bait_check = 0.0
         timeout = max(float(s['delay_s']), 12.0)
         while self.running:
-            if fish.start_fish:
+            snap = fish.snapshot()
+            if snap['start_fish']:
                 return 'already'
             now = time.perf_counter()
             decision = tracker.due(now)
             if not decision:
-                v = fish.processed_version
+                v = snap['version']
                 if v != last_version:
                     last_version = v
-                    decision = tracker.feed(fish.frame_time, fish.hook_pointer, fish.hook_zones, height)
+                    decision = tracker.feed(snap['frame_time'], snap['hook_pointer'], snap['hook_zones'], height)
             if decision:
                 self._phase('hook', '提竿')
                 self.work.click(s['click'])
@@ -230,32 +232,38 @@ class FishingRunner:
         ended_since = None
         while self.running:
             t = time.perf_counter()
-            fishing = fish.start_fish
-            if fish.processed_version != last_version:
-                last_version = fish.processed_version
+            snap = fish.snapshot()
+            fishing = snap['start_fish']
+            if snap['version'] != last_version:
+                last_version = snap['version']
                 if fishing:
-                    self.ctl.on_frame(fish.frame_time, fish.force)
+                    self.ctl.on_frame(snap['frame_time'], snap['force'])
             if fishing:
                 ended_since = None
                 if self.ctl.allow(t):
                     work.click(s['click'])
                     self.ctl.on_click(time.perf_counter())
-                if fish.is_swing and t - last_swing > 1:
+                if snap['is_swing'] and t - last_swing > 1:
                     fish.is_swing = False
                     last_swing = t
                     work.drag(s['swing_p'], Direction.LEFT, self.drag_distance)
                     work.drag(s['swing_p'], Direction.RIGHT, self.drag_distance)
-                burst_force = (min(float(s['burst_force']), fish.marker - 0.02)
-                               if fish.marker else float(s['burst_force']))
-                if fish.cy_progress >= 0.99 and burst_force <= fish.force < 0.99 and t - last_burst > 1.2:
+                burst_ready = False
+                if s.get('burst_any_tension', True):
+                    burst_ready = snap['cy_progress'] >= 0.97
+                else:
+                    mk = snap['marker']
+                    burst_force = min(float(s['burst_force']), mk - 0.02) if mk else float(s['burst_force'])
+                    burst_ready = snap['cy_progress'] >= 0.99 and burst_force <= snap['force'] < 0.99
+                if burst_ready and t - last_burst > 1.2:
                     last_burst = t
                     work.drag(s['click'], Direction.UP, self.drag_distance)
-                    self.log('爆发！')
+                    self.log(f"爆发！（能量 {round(snap['cy_progress'] * 100)}%，张力 {snap['force']:.2f}）")
                     self.timer.wait(0.1)
             else:
                 if ended_since is None:
                     ended_since = t
-                elif t - ended_since > 1.0 or fish.start_kill:
+                elif t - ended_since > 1.0 or snap['start_kill']:
                     return t - start
             if t - start > self.MAX_FIGHT:
                 self.log('遛鱼超时')

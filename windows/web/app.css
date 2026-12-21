@@ -307,59 +307,15 @@ details.adv .group { padding-top: 0; }
 .manual p { margin: 6px 0; }
 .manual .sub { display: block; font-weight: 400; margin-top: 2px; }
 
-/* ---------- 启动口令与分享页 ---------- */
-.gate-mask {
-  position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 20px;
-  background:
-    radial-gradient(760px 460px at 20% 10%, rgba(45, 212, 191, 0.16), transparent 60%),
-    radial-gradient(700px 420px at 85% 90%, rgba(56, 189, 248, 0.14), transparent 58%),
-    rgba(7, 11, 18, 0.96);
-  backdrop-filter: blur(10px);
+/* ---------- 模拟器扫描列表 ---------- */
+.emu-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(11, 17, 26, 0.72); border: 1px solid var(--border); }
+.emu-empty { font-size: 12.5px; color: var(--text-3); }
+.emu-item {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px; border-radius: 9px;
+  border: 1px solid rgba(45, 212, 191, 0.32); background: rgba(45, 212, 191, 0.08);
+  color: var(--text); font-size: 12.5px; cursor: pointer; transition: background .15s, border-color .15s;
 }
-.gate-card {
-  width: 520px; max-width: 94vw; padding: 26px 28px 24px; border-radius: 18px;
-  background: rgba(16, 22, 32, 0.96); border: 1px solid var(--border-strong);
-  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.58);
-}
-.gate-card.shake { animation: gateShake .36s ease; }
-@keyframes gateShake {
-  0%, 100% { transform: translateX(0); }
-  22% { transform: translateX(-8px); }
-  45% { transform: translateX(7px); }
-  70% { transform: translateX(-4px); }
-}
-.gate-head { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
-.gate-head .brand-logo { width: 44px; height: 44px; flex: none; }
-.gate-title { font-size: 20px; font-weight: 700; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.gate-date { font-size: 12px; font-weight: 500; color: var(--accent); padding: 2px 8px; border-radius: 999px; background: rgba(45, 212, 191, 0.12); border: 1px solid rgba(45, 212, 191, 0.3); font-variant-numeric: tabular-nums; }
-.gate-sub { font-size: 12.5px; color: var(--text-3); margin-top: 2px; }
-.gate-tip {
-  display: flex; align-items: flex-start; gap: 10px; padding: 11px 14px; border-radius: 12px;
-  background: rgba(45, 212, 191, 0.09); border: 1px solid rgba(45, 212, 191, 0.28);
-  color: var(--text-2); font-size: 13.5px; line-height: 1.55; margin-bottom: 16px;
-}
-.gate-tip .ic { color: var(--accent); margin-top: 2px; }
-.gate-tip b { color: #fff; font-weight: 600; }
-.gate-form { display: flex; gap: 10px; }
-.gate-input {
-  flex: 1; padding: 10px 14px; border-radius: 11px; border: 1px solid var(--border-strong);
-  background: #0b111a; color: var(--text); font-size: 15px; outline: none; user-select: text;
-  transition: border-color .15s, box-shadow .15s;
-}
-.gate-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.22); }
-.gate-btn { padding: 10px 22px; font-size: 14.5px; font-weight: 600; border-radius: 11px; }
-.gate-err { margin-top: 10px; font-size: 13px; color: var(--bad); }
-.gate-ad {
-  margin-top: 20px; padding: 14px 16px; border-radius: 12px;
-  background: var(--surface); border: 1px solid var(--border); user-select: text;
-}
-.gate-ad-label { font-size: 12px; font-weight: 600; color: var(--warn); margin-bottom: 6px; letter-spacing: 0.3px; }
-.gate-ad p { margin: 0 0 10px; font-size: 13px; color: var(--text-2); line-height: 1.65; }
-.gate-link {
-  display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 9px;
-  background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.32);
-  color: var(--accent-2); text-decoration: none; font-size: 13px; word-break: break-all;
-  transition: background .15s, border-color .15s, color .15s;
-}
-.gate-link:hover { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc; }
-.gate-link .ic { width: 15px; height: 15px; }
+.emu-item:hover { background: rgba(45, 212, 191, 0.18); border-color: rgba(45, 212, 191, 0.6); }
+.emu-tag { padding: 1px 6px; border-radius: 6px; background: rgba(45, 212, 191, 0.2); color: var(--accent); font-weight: 600; font-size: 11.5px; }
+.emu-name { font-weight: 600; }
+.emu-meta { color: var(--text-2); font-family: var(--mono); font-size: 12px; }

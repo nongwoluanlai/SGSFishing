@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
 """多模拟器采集与触控后端。
 
-支持三种后端（auto 模式自动按优先级选择）：
+支持四种后端（auto 模式自动按优先级选择）：
 1. mumu_ipc ：MuMu 12 / MuMu Nx 原生共享内存接口（external_renderer_ipc.dll）
               单帧 ~1ms、无 H.264 压缩色偏、极低 CPU、支持最小化、原生触控零 ADB 延迟。
-2. window   ：Windows PrintWindow(PW_RENDERFULLCONTENT) 窗口直采 + ADB/scrcpy 触控
-              兼容雷电 / 蓝叠 / 夜神 / 逍遥 / MuMu 等所有主流模拟器，无视频编解码开销、无压缩色偏。
-3. scrcpy   ：ADB + scrcpy 视频流（限宽 800、降码率至 2.5Mbps 减负），作为真机/云手机/最小化兜底。
+2. ldplayer ：雷电模拟器（4 / 5 / 9）专享直采，通过 ldconsole.exe list2 精准匹配多开实例与渲染窗口，
+              兼容 emulator-5554 与 127.0.0.1:5555，搭配像素级缩放校正的低延迟 scrcpy 触控。
+3. window   ：Windows PrintWindow / BitBlt 通用窗口直采 + 缩放校正触控
+              兼容蓝叠 / 夜神 / 逍遥 / 雷电 / MuMu 等主流模拟器，无视频编解码开销、无压缩色偏。
+4. scrcpy   ：ADB + scrcpy 视频流（限宽 800、降码率至 2.5Mbps 减负），作为真机/云手机/最小化兜底。
 """
 import ctypes
 import ctypes.wintypes as wt
 import json
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -84,6 +87,43 @@ class _AdbInputControl:
                 f'input swipe {int(round(start_x))} {int(round(start_y))} '
                 f'{int(round(end_x))} {int(round(end_y))} 120'
             )
+
+
+class _ScaledControl:
+    """把采集帧坐标系（src_res）精确映射到触控后端坐标系（dst_res），彻底消除窗口缩放/scrcpy 限宽引起的点击偏移"""
+
+    def __init__(self, inner, src_res, dst_res_getter):
+        self._inner = inner
+        self._src_res = (int(src_res[0]), int(src_res[1]))
+        self._dst_getter = dst_res_getter if callable(dst_res_getter) else (lambda: dst_res_getter)
+
+    def _ratios(self):
+        dst = self._dst_getter()
+        sw, sh = self._src_res
+        if not dst or sw <= 0 or sh <= 0 or dst[0] <= 0 or dst[1] <= 0:
+            return 1.0, 1.0, sw, sh
+        return dst[0] / float(sw), dst[1] / float(sh), int(dst[0]), int(dst[1])
+
+    def _map_xy(self, x, y):
+        rx, ry, dw, dh = self._ratios()
+        mx = int(round(x * rx))
+        my = int(round(y * ry))
+        if dw > 0:
+            mx = max(0, min(dw - 1, mx))
+        if dh > 0:
+            my = max(0, min(dh - 1, my))
+        return mx, my
+
+    def touch(self, x, y, action=scrcpy.ACTION_DOWN, touch_id=1):
+        mx, my = self._map_xy(x, y)
+        return self._inner.touch(mx, my, action, touch_id)
+
+    def swipe(self, start_x, start_y, end_x, end_y, move_step_length=5):
+        rx, ry, _, _ = self._ratios()
+        sx, sy = self._map_xy(start_x, start_y)
+        ex, ey = self._map_xy(end_x, end_y)
+        step = max(1, int(round(move_step_length * min(rx, ry))))
+        return self._inner.swipe(sx, sy, ex, ey, step)
 
 
 class _BackendClient:
@@ -365,7 +405,202 @@ class MuMuIPCBackend:
             self._cid = 0
 
 
-# ---------- 2. 通用窗口直采后端（兼容雷电 / 蓝叠 / 夜神 / 逍遥 / MuMu） ----------
+# ---------- 2. 雷电模拟器（4 / 5 / 9）实例发现与端口匹配 ----------
+
+def _find_ldplayer_roots():
+    """查找本机雷电模拟器（LDPlayer 4 / 5 / 9）安装根目录"""
+    roots = []
+    seen = set()
+
+    def _add(p):
+        if not p:
+            return
+        norm = os.path.normpath(p)
+        low = norm.lower()
+        if low not in seen and os.path.isdir(norm):
+            seen.add(low)
+            roots.append(norm)
+
+    if os.name == 'nt':
+        # 1) 从运行中的雷电进程反查安装目录
+        try:
+            out = subprocess.check_output(
+                ['powershell', '-NoProfile', '-Command',
+                 "Get-Process dnplayer,LDPlayer,ld9boxheadless,LdBoxHeadless -ErrorAction SilentlyContinue "
+                 "| Select-Object -ExpandProperty Path"],
+                timeout=3, stderr=subprocess.DEVNULL, creationflags=0x08000000
+            ).decode('utf-8', errors='ignore')
+            for line in out.splitlines():
+                p = line.strip()
+                if not p or not os.path.isfile(p):
+                    continue
+                cur = os.path.dirname(p)
+                for _ in range(4):
+                    if (os.path.isfile(os.path.join(cur, 'ldconsole.exe'))
+                            or os.path.isfile(os.path.join(cur, 'dnconsole.exe'))):
+                        _add(cur)
+                        break
+                    nxt = os.path.dirname(cur)
+                    if nxt == cur:
+                        break
+                    cur = nxt
+        except Exception:
+            pass
+
+        # 2) 从 Windows 注册表读取雷电安装路径
+        try:
+            import winreg
+            reg_keys = (
+                (winreg.HKEY_CURRENT_USER, r'Software\leidian\LDPlayer9'),
+                (winreg.HKEY_CURRENT_USER, r'Software\leidian\LDPlayer64'),
+                (winreg.HKEY_CURRENT_USER, r'Software\leidian\LDPlayer'),
+                (winreg.HKEY_CURRENT_USER, r'Software\ChangZhi\dnplayer2'),
+                (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\leidian\LDPlayer9'),
+            )
+            for root_hkey, subkey in reg_keys:
+                try:
+                    with winreg.OpenKey(root_hkey, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, 'InstallDir')
+                        _add(val)
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    # 3) 常见默认安装路径
+    for drive in ('C:', 'D:', 'E:', 'F:'):
+        for sub in (
+            r'leidian\LDPlayer9',
+            r'leidian\LDPlayer64',
+            r'leidian\LDPlayer4',
+            r'leidian\LDPlayer3',
+            r'leidian\LDPlayer',
+            r'LDPlayer\LDPlayer9',
+            r'LDPlayer\LDPlayer4.0',
+            r'ChangZhi\dnplayer2',
+            r'Program Files\leidian\LDPlayer9',
+        ):
+            _add(os.path.join(drive + os.sep, sub))
+    return roots
+
+
+def _locate_ldconsole(root):
+    """定位 ldconsole.exe（雷电 4/5/9）或 dnconsole.exe（旧版）"""
+    for name in ('ldconsole.exe', 'dnconsole.exe'):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _parse_ldconsole_list2(text):
+    """解析 ldconsole.exe list2 输出。
+
+    每行格式：index,title,top_hwnd,bind_hwnd,is_android_started,pid,vbox_pid[,width,height,dpi]
+    """
+    instances = []
+    for raw_line in (text or '').splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(',')
+        if len(parts) < 7:
+            continue
+        try:
+            idx = int(parts[0].strip())
+            top_hwnd = int(parts[2].strip())
+            bind_hwnd = int(parts[3].strip())
+            started = int(parts[4].strip()) == 1
+            pid = int(parts[5].strip())
+            vbox_pid = int(parts[6].strip())
+        except ValueError:
+            continue
+        item = {
+            'index': idx,
+            'title': parts[1].strip(),
+            'top_hwnd': top_hwnd,
+            'bind_hwnd': bind_hwnd,
+            'is_android_started': started,
+            'pid': pid,
+            'vbox_pid': vbox_pid,
+            'adb_port': 5555 + idx * 2,
+            'emulator_serial': f'emulator-{5554 + idx * 2}',
+        }
+        if len(parts) >= 9:
+            try:
+                item['width'] = int(parts[7].strip())
+                item['height'] = int(parts[8].strip())
+            except ValueError:
+                pass
+        instances.append(item)
+    return instances
+
+
+def _query_ldplayer_instances(console_path):
+    """调用 ldconsole.exe list2 获取雷电多开实例列表"""
+    if not console_path or not os.path.isfile(console_path):
+        return []
+    try:
+        raw = subprocess.check_output(
+            [console_path, 'list2'],
+            timeout=4, stderr=subprocess.DEVNULL, creationflags=0x08000000
+        )
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            text = raw.decode('gbk', errors='ignore')
+        return _parse_ldconsole_list2(text)
+    except Exception:
+        return []
+
+
+def _choose_ldplayer_instance(instances, port):
+    """根据用户配置的端口匹配运行中的雷电模拟器实例（兼容 5555+2*idx 与 5554+2*idx）"""
+    running = [it for it in instances if it.get('is_android_started')]
+    if not running:
+        return None
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return None
+    # 1) 精确匹配标准 ADB 端口（5555, 5557, ...）或 emulator 控制台端口（5554, 5556, ...）
+    for it in running:
+        idx = int(it['index'])
+        if p == 5555 + idx * 2 or p == 5554 + idx * 2:
+            return it
+    # 2) 如果仅运行了 1 个雷电实例且用户保留常见默认端口（5555 / 5554 / 7555），直接绑定该实例
+    if len(running) == 1 and p in (5555, 5554, 7555):
+        return running[0]
+    return None
+
+
+def _ldplayer_candidate_serials(ip, port):
+    """按端口推算可能的 ADB 设备序列号（同时兼容 127.0.0.1:5555 与 emulator-5554 两种形式）"""
+    serials = []
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return [f'{ip}:{port}']
+
+    def _add(s):
+        if s and s not in serials:
+            serials.append(s)
+
+    if 5554 <= p <= 5682:
+        if p % 2 == 1:
+            # 5555 -> 优先 127.0.0.1:5555，同时兼容本地 emulator-5554
+            _add(f'{ip}:{p}')
+            _add(f'emulator-{p - 1}')
+        else:
+            # 5554 -> 优先 emulator-5554，同时兼容 127.0.0.1:5555
+            _add(f'emulator-{p}')
+            _add(f'{ip}:{p + 1}')
+    else:
+        _add(f'{ip}:{p}')
+    return serials
+
+
+# ---------- 3. 通用窗口直采工具与 ADB 辅助 ----------
 
 _EMU_TITLE_KEYWORDS = (
     'mumu', '雷电', 'ldplayer', '蓝叠', 'bluestacks', '夜神', 'nox',
@@ -373,7 +608,7 @@ _EMU_TITLE_KEYWORDS = (
 )
 _RENDER_CLASS_HINTS = (
     'nemudisplay', 'renderwindow', 'therender', 'subwin', 'qt5156qwindowicon',
-    'qt5qwindowicon', 'blueStacksapp', 'screenboardclassname', 'opengl',
+    'qt5qwindowicon', 'bluestacksapp', 'screenboardclassname', 'opengl',
 )
 
 
@@ -434,10 +669,13 @@ def _find_emulator_render_hwnd():
         cb = ctypes.create_unicode_buffer(128)
         u32.GetClassNameW(ch, cb, 128)
         cls_low = cb.value.lower()
+        tb = ctypes.create_unicode_buffer(128)
+        u32.GetWindowTextW(ch, tb, 128)
+        txt_low = tb.value.lower()
         area = r.right * r.bottom
-        # 优先匹配常见渲染控件类且宽高比接近横屏（1.4~2.2）
+        # 优先匹配常见渲染控件类或标题（如雷电的 RenderWindow / TheRender）且宽高比接近横屏（1.3~2.3）
         ratio = r.right / max(1, r.bottom)
-        bonus = 2.0 if any(h in cls_low for h in _RENDER_CLASS_HINTS) else 1.0
+        bonus = 2.0 if any(h in cls_low or h in txt_low for h in _RENDER_CLASS_HINTS) else 1.0
         if 1.3 <= ratio <= 2.3:
             bonus *= 1.5
         score = area * bonus
@@ -464,13 +702,18 @@ class _BITMAPINFO(ctypes.Structure):
     _fields_ = [('bmiHeader', _BITMAPINFOHEADER), ('bmiColors', wt.DWORD * 3)]
 
 
-def _grab_hwnd_bgr(hwnd):
-    """通过 PrintWindow(PW_RENDERFULLCONTENT=2) 抓取窗口客户区 BGR 图像"""
+SRCCOPY = 0x00CC0020
+
+
+def _grab_hwnd_bgr(hwnd, allow_bitblt=True):
+    """通过 PrintWindow(PW_RENDERFULLCONTENT) 抓取窗口客户区 BGR 图像，黑屏时尝试 BitBlt 兜底"""
     u32 = ctypes.WinDLL('user32', use_last_error=True)
     gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
     u32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
     u32.GetWindowDC.argtypes = [wt.HWND]
     u32.GetWindowDC.restype = wt.HDC
+    u32.GetDC.argtypes = [wt.HWND]
+    u32.GetDC.restype = wt.HDC
     u32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
     u32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
     u32.PrintWindow.restype = wt.BOOL
@@ -482,6 +725,11 @@ def _grab_hwnd_bgr(hwnd):
     gdi32.SelectObject.restype = wt.HGDIOBJ
     gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
     gdi32.DeleteDC.argtypes = [wt.HDC]
+    gdi32.BitBlt.argtypes = [
+        wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD,
+    ]
+    gdi32.BitBlt.restype = wt.BOOL
     gdi32.GetDIBits.argtypes = [
         wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.POINTER(_BITMAPINFO), wt.UINT
     ]
@@ -498,13 +746,8 @@ def _grab_hwnd_bgr(hwnd):
     memdc = gdi32.CreateCompatibleDC(hdc)
     hbmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
     old = gdi32.SelectObject(memdc, hbmp)
-    try:
-        # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
-        ok = u32.PrintWindow(hwnd, memdc, 3)
-        if not ok:
-            ok = u32.PrintWindow(hwnd, memdc, 2)
-        if not ok:
-            return None
+
+    def _read_bgr():
         bmi = _BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
@@ -516,7 +759,31 @@ def _grab_hwnd_bgr(hwnd):
         lines = gdi32.GetDIBits(memdc, hbmp, 0, h, buf.ctypes.data, ctypes.byref(bmi), 0)
         if lines <= 0:
             return None
-        bgr = buf[:, :, :3].copy()
+        return buf[:, :, :3].copy()
+
+    try:
+        # 1) 优先 PrintWindow：支持窗口被遮挡
+        bgr = None
+        ok = u32.PrintWindow(hwnd, memdc, 3)  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+        if not ok:
+            ok = u32.PrintWindow(hwnd, memdc, 2)
+        if ok:
+            bgr = _read_bgr()
+
+        # 2) 部分雷电 OpenGL 模式下 PrintWindow 可能全黑：尝试客户区 BitBlt 兜底
+        if allow_bitblt and (bgr is None or float(bgr.mean()) < 1.0):
+            cdc = u32.GetDC(hwnd)
+            if cdc:
+                try:
+                    if gdi32.BitBlt(memdc, 0, 0, w, h, cdc, 0, 0, SRCCOPY):
+                        bgr2 = _read_bgr()
+                        if bgr2 is not None and float(bgr2.mean()) >= 1.0:
+                            bgr = bgr2
+                finally:
+                    u32.ReleaseDC(hwnd, cdc)
+
+        if bgr is None:
+            return None
         if w > 960:
             nh = max(1, int(round(h * 800.0 / w)))
             bgr = cv2.resize(bgr, (800, nh), interpolation=cv2.INTER_AREA)
@@ -528,62 +795,139 @@ def _grab_hwnd_bgr(hwnd):
         u32.ReleaseDC(hwnd, hdc)
 
 
-def _connect_adb_device(target, timeout=15):
-    start = time.perf_counter()
-    try:
-        adb.disconnect(target)
-    except Exception:
-        pass
-    time.sleep(0.3)
-    try:
-        adb.connect(target)
-    except AdbError as e:
-        raise ConnectionError(f'无法连接模拟器 {target}，请检查端口 port 是否正确、模拟器是否已启动 ({e})')
-    while not adb.device_list():
-        time.sleep(0.3)
-        if time.perf_counter() - start > timeout:
+def _parse_wm_size(output, fallback_res):
+    """解析 `adb shell wm size` 输出并按采集画面的横竖屏方向对齐"""
+    if not output:
+        return fallback_res
+    w = h = None
+    # 优先取 Override size，其次 Physical size
+    for label in ('Override size', 'Physical size'):
+        m = re.search(rf'{label}:\s*(\d+)\s*x\s*(\d+)', output, re.IGNORECASE)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
             break
-    for d in adb.device_list():
-        if d.get_serialno() == target:
-            return d
-    raise ConnectionError(f'模拟器连接出错: 未找到设备 {target}，请检查端口 port')
+    if w is None or h is None or w <= 0 or h <= 0:
+        return fallback_res
+    if fallback_res and fallback_res[0] >= fallback_res[1]:
+        return (max(w, h), min(w, h))
+    if fallback_res and fallback_res[0] < fallback_res[1]:
+        return (min(w, h), max(w, h))
+    return (w, h)
 
 
-class WindowCaptureBackend:
-    """通用窗口直采（PrintWindow）+ ADB/scrcpy 触控，兼容雷电/蓝叠/夜神/逍遥/MuMu"""
+def _query_adb_screen_size(device, fallback_res):
+    """查询安卓设备当前逻辑分辨率（供 ADB input 坐标缩放使用）"""
+    try:
+        out = device.shell('wm size')
+        return _parse_wm_size(out, fallback_res)
+    except Exception:
+        return fallback_res
+
+
+def _find_online_device(candidates):
+    """在当前 adb.device_list() 中查找匹配候选序列号的在线设备"""
+    try:
+        devices = adb.device_list()
+    except Exception:
+        return None, None
+    by_serial = {}
+    for d in devices:
+        try:
+            sn = d.get_serialno()
+        except Exception:
+            sn = getattr(d, 'serial', '')
+        if sn:
+            by_serial[sn] = d
+    for cand in candidates:
+        if cand in by_serial:
+            return by_serial[cand], cand
+    return None, None
+
+
+def _connect_adb_device(ip, port, timeout=15, prefer_serials=None):
+    """连接 ADB 设备，自动兼容雷电 emulator-5554 与标准 ip:port 两种形态。
+
+    返回 (AdbDevice, 实际使用的序列号)。
+    """
+    candidates = []
+    for s in list(prefer_serials or []) + _ldplayer_candidate_serials(ip, port):
+        if s and s not in candidates:
+            candidates.append(s)
+
+    # 1) 优先直接复用已经在线的设备（雷电本地 ADB 的 emulator-5554 无需也不可 disconnect）
+    dev, serial = _find_online_device(candidates)
+    if dev is not None:
+        return dev, serial
+
+    # 2) 对 ip:port 形式的候选地址执行 adb connect
+    tcp_targets = [c for c in candidates if ':' in c]
+    last_err = None
+    for target in tcp_targets:
+        try:
+            adb.connect(target)
+        except AdbError as e:
+            last_err = e
+
+    start = time.perf_counter()
+    while time.perf_counter() - start <= timeout:
+        dev, serial = _find_online_device(candidates)
+        if dev is not None:
+            return dev, serial
+        time.sleep(0.3)
+
+    if last_err is not None:
+        raise ConnectionError(f'无法连接模拟器 {ip}:{port}，请检查端口与模拟器 ADB 设置 ({last_err})')
+    raise ConnectionError(
+        f'模拟器连接出错: 未找到设备（已尝试 {", ".join(candidates)}），请确认模拟器已启动并开启 ADB 调试'
+    )
+
+
+class _BaseWindowCaptureBackend:
+    """窗口直采公共基类：PrintWindow/BitBlt 抓图 + 坐标缩放校正的 scrcpy/ADB 触控"""
 
     name = 'window'
     label = '窗口直采'
     default_hook_latency = 0.055
 
-    def __init__(self, settings):
-        if os.name != 'nt':
-            raise RuntimeError('窗口直采仅支持 Windows')
-        self.target = settings['ip'] + ':' + str(settings['port'])
+    def __init__(self, settings, hwnd, title, adb_ip, adb_port, prefer_serials=None, extra_info=''):
+        self._ip = adb_ip
+        self._port = int(adb_port)
+        self._adb_serial = None
         self.cap_fps = max(10, min(120, int(settings.get('cap_fps', 30))))
-        self._hwnd, self._title = _find_emulator_render_hwnd()
-        if not self._hwnd:
-            raise RuntimeError('未找到可见的模拟器窗口（请勿最小化模拟器）')
+        self._hwnd = hwnd
+        self._title = title
         probe = _grab_hwnd_bgr(self._hwnd)
         if probe is None or float(probe.mean()) < 1.0:
             raise RuntimeError(f'窗口直采探测黑屏（{self._title}），将自动切换其他采集方式')
         self.resolution = (probe.shape[1], probe.shape[0])
-        self._device = _connect_adb_device(self.target)
-        # 触控优先复用 scrcpy 低延迟触控（极低码率 1fps 仅保活控制通道），失败则降级 ADB input
+        self._device, self._adb_serial = _connect_adb_device(self._ip, self._port, prefer_serials=prefer_serials)
+
+        # 触控优先复用 scrcpy 低延迟通道（max_width=800 保持 1px 精度、1fps 极低码率几乎零开销），
+        # 并通过 _ScaledControl 将采集帧坐标精确映射到触控坐标系
         self._scrcpy_ctl = None
+        ctl_mode = 'ADB input'
         try:
-            sc = scrcpy.Client(device=self._device, max_width=160, bitrate=100_000, max_fps=1)
+            sc = scrcpy.Client(device=self._device, max_width=800, bitrate=100_000, max_fps=1)
             sc.start(True, True)
             self._scrcpy_ctl = sc
-            ctrl = sc.control
+            ctrl = _ScaledControl(sc.control, self.resolution, lambda: sc.resolution or self.resolution)
+            ctl_mode = f'scrcpy 触控 {sc.resolution[0]}x{sc.resolution[1]}' if sc.resolution else 'scrcpy 触控'
         except Exception:
-            ctrl = _AdbInputControl(self._device, self.resolution)
+            dev_res = _query_adb_screen_size(self._device, self.resolution)
+            raw_ctrl = _AdbInputControl(self._device, dev_res)
+            ctrl = _ScaledControl(raw_ctrl, self.resolution, dev_res)
+            ctl_mode = f'ADB 触控 {dev_res[0]}x{dev_res[1]}'
+
         self.client = _BackendClient(ctrl, self.name, self.default_hook_latency)
         self.client.resolution = self.resolution
         self._callbacks = []
         self._cb_lock = threading.Lock()
         self._running = True
-        print(f'已通过窗口直采连接（{self._title}，{self.resolution[0]}x{self.resolution[1]}，目标 {self.cap_fps} fps）')
+        info = f'{extra_info}，' if extra_info else ''
+        print(
+            f'已通过{self.label}连接（{self._title}，{info}画面 {self.resolution[0]}x{self.resolution[1]}，'
+            f'{ctl_mode}，ADB {self._adb_serial}，目标 {self.cap_fps} fps）'
+        )
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -631,28 +975,105 @@ class WindowCaptureBackend:
             except Exception:
                 pass
             self._scrcpy_ctl = None
-        try:
-            adb.disconnect(self.target)
-        except Exception:
-            pass
+        if self._adb_serial and ':' in self._adb_serial:
+            try:
+                adb.disconnect(self._adb_serial)
+            except Exception:
+                pass
 
 
-# ---------- 3. scrcpy 优化兜底后端 ----------
+class LDPlayerBackend(_BaseWindowCaptureBackend):
+    """雷电模拟器（4 / 5 / 9）专享直采：ldconsole 精准定位实例与渲染句柄，支持多开"""
+
+    name = 'ldplayer'
+    label = '雷电模拟器直采'
+    default_hook_latency = 0.050
+
+    def __init__(self, settings):
+        if os.name != 'nt':
+            raise RuntimeError('雷电模拟器直采仅支持 Windows')
+        port = int(settings['port'])
+        roots = _find_ldplayer_roots()
+        if not roots:
+            raise RuntimeError('未检测到本机雷电模拟器安装目录')
+
+        chosen = None
+        for root in roots:
+            console = _locate_ldconsole(root)
+            if not console:
+                continue
+            insts = _query_ldplayer_instances(console)
+            inst = _choose_ldplayer_instance(insts, port)
+            if inst is not None:
+                chosen = inst
+                break
+
+        if chosen is None:
+            raise RuntimeError(f'未找到匹配端口 {port} 的运行中雷电实例（雷电默认 5555，多开 5557/5559…）')
+
+        u32 = ctypes.WinDLL('user32', use_last_error=True)
+        u32.IsIconic.argtypes = [wt.HWND]
+        top_hwnd = int(chosen.get('top_hwnd') or 0)
+        bind_hwnd = int(chosen.get('bind_hwnd') or 0)
+        if top_hwnd and u32.IsIconic(top_hwnd):
+            raise RuntimeError(f'雷电实例 #{chosen["index"]}（{chosen["title"]}）当前已最小化，将尝试切换 scrcpy')
+        if not bind_hwnd:
+            raise RuntimeError(f'雷电实例 #{chosen["index"]} 未就绪（无有效渲染窗口句柄 bind_hwnd）')
+        target_hwnd = bind_hwnd
+
+        prefer = [chosen['emulator_serial'], f'{settings["ip"]}:{chosen["adb_port"]}']
+        super().__init__(
+            settings=settings,
+            hwnd=target_hwnd,
+            title=chosen['title'] or f'雷电模拟器 #{chosen["index"]}',
+            adb_ip=settings['ip'],
+            adb_port=chosen['adb_port'],
+            prefer_serials=prefer,
+            extra_info=f'实例 #{chosen["index"]}',
+        )
+
+
+class WindowCaptureBackend(_BaseWindowCaptureBackend):
+    """通用窗口直采（PrintWindow / BitBlt）+ 缩放校正触控，兼容蓝叠/夜神/逍遥/雷电/MuMu"""
+
+    name = 'window'
+    label = '窗口直采'
+    default_hook_latency = 0.055
+
+    def __init__(self, settings):
+        if os.name != 'nt':
+            raise RuntimeError('窗口直采仅支持 Windows')
+        hwnd, title = _find_emulator_render_hwnd()
+        if not hwnd:
+            raise RuntimeError('未找到可见的模拟器窗口（请勿最小化模拟器）')
+        super().__init__(
+            settings=settings,
+            hwnd=hwnd,
+            title=title,
+            adb_ip=settings['ip'],
+            adb_port=int(settings['port']),
+        )
+
+
+# ---------- 4. scrcpy 优化兜底后端 ----------
 
 class ScrcpyBackend:
-    """ADB + scrcpy 视频流（限宽 800、码率 2.5Mbps 减负）"""
+    """ADB + scrcpy 视频流（限宽 800、码率 2.5Mbps 减负），支持雷电最小化与真机"""
 
     name = 'scrcpy'
     label = 'scrcpy 视频流'
     default_hook_latency = 0.095
 
     def __init__(self, settings):
-        self.target = settings['ip'] + ':' + str(settings['port'])
+        self.ip = settings['ip']
+        self.port = int(settings['port'])
+        self.target = f'{self.ip}:{self.port}'
+        self._adb_serial = None
         self.client = None
         self.device = None
         print('等待模拟器连接（scrcpy）')
         try:
-            self.device = _connect_adb_device(self.target, timeout=20)
+            self.device, self._adb_serial = _connect_adb_device(self.ip, self.port, timeout=20)
             self.client = scrcpy.Client(
                 device=self.device,
                 max_width=800,
@@ -662,7 +1083,7 @@ class ScrcpyBackend:
             self.client.backend = self.name
             self.client.default_hook_latency = self.default_hook_latency
             self.client.start(True, True)
-            print(f'已通过 scrcpy 连接（{self.target}，限宽 800，目标 {settings.get("cap_fps", 30)} fps）')
+            print(f'已通过 scrcpy 连接（{self._adb_serial}，限宽 800，目标 {settings.get("cap_fps", 30)} fps）')
         except Exception:
             self.quit()
             raise
@@ -683,7 +1104,77 @@ class ScrcpyBackend:
             except Exception:
                 pass
             self.client = None
-        try:
-            adb.disconnect(self.target)
-        except Exception:
-            pass
+        if self._adb_serial and ':' in self._adb_serial:
+            try:
+                adb.disconnect(self._adb_serial)
+            except Exception:
+                pass
+
+
+def discover_emulators():
+    """扫描本机正在运行的 MuMu 与雷电模拟器实例，返回可直接填入设置的列表。"""
+    found = []
+    seen = set()
+
+    if os.name != 'nt':
+        return found
+
+    # 1) 扫描 MuMu 12 / Nx
+    for root in _find_mumu_roots():
+        _, mgr = _locate_mumu_dll_and_manager(root)
+        if not mgr:
+            continue
+        for it in _query_mumu_instances(mgr):
+            if not it.get('is_android_started'):
+                continue
+            try:
+                idx = int(it.get('index', 0))
+            except (TypeError, ValueError):
+                idx = 0
+            try:
+                port = int(it.get('adb_port') or (16384 + 32 * idx))
+            except (TypeError, ValueError):
+                port = 16384 + 32 * idx
+            key = ('mumu_ipc', idx, port)
+            if key in seen:
+                continue
+            seen.add(key)
+            w = it.get('width') or it.get('resolution_width')
+            h = it.get('height') or it.get('resolution_height')
+            res = f'{w}x{h}' if w and h else ''
+            found.append({
+                'capture_mode': 'mumu_ipc',
+                'type_label': 'MuMu',
+                'index': idx,
+                'name': str(it.get('name') or f'MuMu 模拟器 #{idx}'),
+                'port': port,
+                'resolution': res,
+            })
+
+    # 2) 扫描雷电 4 / 5 / 9
+    for root in _find_ldplayer_roots():
+        console = _locate_ldconsole(root)
+        if not console:
+            continue
+        for it in _query_ldplayer_instances(console):
+            if not it.get('is_android_started'):
+                continue
+            idx = int(it['index'])
+            port = int(it['adb_port'])
+            key = ('ldplayer', idx, port)
+            if key in seen:
+                continue
+            seen.add(key)
+            w, h = it.get('width'), it.get('height')
+            res = f'{w}x{h}' if w and h else ''
+            found.append({
+                'capture_mode': 'ldplayer',
+                'type_label': '雷电',
+                'index': idx,
+                'name': str(it.get('title') or f'雷电模拟器 #{idx}'),
+                'port': port,
+                'resolution': res,
+            })
+
+    return found
+

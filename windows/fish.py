@@ -23,7 +23,7 @@ def check_image(image, ck_img, t):
 
 
 class MatchBTN:
-    """斩杀界面的 8 个方向按钮（上下左右 / 风火雷电）模板匹配器"""
+    """斩杀界面的 8 个方向按钮（上下左右 / 风火雷电）多峰 NMS 模板匹配器"""
 
     def __init__(self, settings):
         images = {name: cv2.cvtColor(cv_imread(get_path('assets/' + file)), cv2.COLOR_BGR2GRAY)
@@ -37,9 +37,9 @@ class MatchBTN:
         self.lei = images['lei']
         self.dian = images['dian']
         self.btn_dict = images
-        self.conf = settings['detect_conf']
+        self.conf = float(settings['detect_conf'])
         region = settings['region']
-        self.kill_btn_size = (region[0] // 20, region[0] // 20)
+        self.kill_btn_size = (max(12, region[0] // 20), max(12, region[0] // 20))
         self.resize(self.kill_btn_size)
 
     def crop(self, image, center, width, height):
@@ -48,12 +48,53 @@ class MatchBTN:
         half_h = int(height // 2)
         x1 = max(0, int(cx) - half_w)
         y1 = max(0, int(cy) - half_h)
-        x2 = min(image.shape[1], cx + half_w)
-        y2 = min(image.shape[0], cy + half_h)
+        x2 = min(image.shape[1], int(cx) + half_w)
+        y2 = min(image.shape[0], int(cy) + half_h)
         return image[y1:y2, x1:x2]
 
+    def match_roi(self, roi_gray, conf=None, max_per_btn=8):
+        """在斩杀区灰度图上执行 8 模板多峰 NMS 匹配，返回按 x 从左到右排列的按钮名列表。
+
+        相比旧版霍夫圆 + 裁图方案：无需霍夫圆参数调优、不阻塞识别线程，且在任意按钮组合下均可稳定识别。
+        """
+        if roi_gray is None or roi_gray.size == 0:
+            return []
+        thresh = float(self.conf if conf is None else conf)
+        tw, th = self.kill_btn_size
+        suppress_x = max(8, int(round(tw * 0.45)))
+        suppress_y = max(8, int(round(th * 0.45)))
+        nms_dx = max(12, int(round(tw * 0.70)))
+        nms_dy = max(12, int(round(th * 0.70)))
+
+        hits = []
+        rh, rw = roi_gray.shape[:2]
+        for name, tpl in self.btn_dict.items():
+            if rh < tpl.shape[0] or rw < tpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(roi_gray, tpl, cv2.TM_CCOEFF_NORMED)
+            res_h, res_w = res.shape[:2]
+            for _ in range(max_per_btn):
+                _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                if max_val < thresh:
+                    break
+                mx, my = int(max_loc[0]), int(max_loc[1])
+                hits.append((float(max_val), mx, my, name))
+                x0 = max(0, mx - suppress_x)
+                y0 = max(0, my - suppress_y)
+                x1 = min(res_w, mx + suppress_x + 1)
+                y1 = min(res_h, my + suppress_y + 1)
+                res[y0:y1, x0:x1] = -1.0
+
+        hits.sort(key=lambda item: -item[0])
+        kept = []
+        for score, mx, my, name in hits:
+            if all(abs(mx - kx) >= nms_dx or abs(my - ky) >= nms_dy for _, kx, ky, _ in kept):
+                kept.append((score, mx, my, name))
+        kept.sort(key=lambda item: item[1])
+        return [name for _, _, _, name in kept]
+
     def match(self, image, region):
-        """对每个圆心位置裁出 3 倍半径的正方形，逐个按钮模板匹配，返回识别到的按钮名（按 x 从左到右）"""
+        """兼容旧接口：对指定圆心列表逐个匹配按钮"""
         result = []
         coords = np.uint16(np.around(region))
         coords = sorted(coords, key=lambda x: x[0])
@@ -63,6 +104,8 @@ class MatchBTN:
             cropped = self.crop(image, center, size, size)
             scores = {}
             for name, btn in self.btn_dict.items():
+                if cropped.shape[0] < btn.shape[0] or cropped.shape[1] < btn.shape[1]:
+                    continue
                 res = cv2.matchTemplate(cropped, btn, cv2.TM_CCOEFF_NORMED)
                 matches = np.where(res > self.conf)
                 if len(matches[0]) > 0:
@@ -76,7 +119,7 @@ class MatchBTN:
             self.btn_dict[name] = cv2.resize(btn, size, interpolation=cv2.INTER_LINEAR)
 
     def down_conf(self):
-        """没识别够时逐步放宽置信度，低于 0.5 则回到 0.8 重新来"""
+        """兼容旧接口"""
         if self.conf >= 0.5:
             self.conf -= 0.02
         else:
@@ -84,14 +127,14 @@ class MatchBTN:
 
 
 class Fish:
-    """画面识别与钓鱼状态维护（后台线程逐帧处理 scrcpy 采集到的画面）"""
+    """画面识别与钓鱼状态维护（后台线程逐帧处理采集到的画面）"""
 
     def __init__(self, settings):
         self.region = None
         self._init = True
         self.kill_br = None
         self.kill_tl = None
-        self.is_swing = False
+        self._is_swing = False
         self.swing_coord = None
         self.swing_check = True
         self.swing_size = None
@@ -106,17 +149,16 @@ class Fish:
         self.image = None
         self.frame_version = 0
         self.capture_time = 0.0        # 最新一帧到达采集回调的时刻（perf_counter）
-        self.frame_time = 0.0          # 最新已处理帧对应的采集时刻（perf_counter）
-        self.processed_version = 0     # 已处理完的帧号（frame_version 由收流线程递增，可能还没算完）
-        self.hook_pointer = None       # 提竿时机量条上的指针纵坐标，None 表示没出现量条
-        self.hook_zones = []
-        self.hook_x = None             # 量条实际横向范围 (x0, x1)
-        self.marker = None             # 张力条上竖针（爆发点）的相对位置 0~1
+        self._frame_time = 0.0         # 最新已处理帧对应的采集时刻（perf_counter）
+        self._processed_version = 0    # 已处理完的帧号
+        self._hook_pointer = None      # 提竿时机量条上的指针纵坐标，None 表示没出现量条
+        self._hook_zones = []
+        self._hook_x = None            # 量条实际横向范围 (x0, x1)
+        self._marker = None            # 张力条上竖针（爆发点）的相对位置 0~1
         self._frame_event = threading.Event()
         self._recent_hook_frames = collections.deque(maxlen=4)
         self._last_hook_snap = 0.0
-        self.process_thread = threading.Thread(target=self.process_frame, daemon=True)
-        self.process_thread.start()
+        self.lock = threading.Lock()
         self.thread_lock = threading.Lock()
         self.sets = settings
         self.coordinate = None
@@ -128,10 +170,11 @@ class Fish:
         self._start_kill = False
         self._start_fish = False
         self._kill_res = []
-        self._force = 0
-        self._cy_progress = 0
-        self.lock = threading.Lock()
+        self._force = 0.0
+        self._cy_progress = 0.0
         self.kill_event = threading.Event()
+        self.process_thread = threading.Thread(target=self.process_frame, daemon=True)
+        self.process_thread.start()
 
     @property
     def force(self):
@@ -146,7 +189,7 @@ class Fish:
     @property
     def kill_res(self):
         with self.lock:
-            return self._kill_res
+            return list(self._kill_res) if self._kill_res else []
 
     @property
     def start_fish(self):
@@ -157,6 +200,84 @@ class Fish:
     def start_kill(self):
         with self.lock:
             return self._start_kill
+
+    @property
+    def hook_pointer(self):
+        with self.lock:
+            return self._hook_pointer
+
+    @hook_pointer.setter
+    def hook_pointer(self, value):
+        with self.lock:
+            self._hook_pointer = value
+
+    @property
+    def hook_zones(self):
+        with self.lock:
+            return list(self._hook_zones)
+
+    @hook_zones.setter
+    def hook_zones(self, value):
+        with self.lock:
+            self._hook_zones = list(value) if value else []
+
+    @property
+    def hook_x(self):
+        with self.lock:
+            return self._hook_x
+
+    @hook_x.setter
+    def hook_x(self, value):
+        with self.lock:
+            self._hook_x = value
+
+    @property
+    def marker(self):
+        with self.lock:
+            return self._marker
+
+    @marker.setter
+    def marker(self, value):
+        with self.lock:
+            self._marker = value
+
+    @property
+    def is_swing(self):
+        with self.lock:
+            return self._is_swing
+
+    @is_swing.setter
+    def is_swing(self, value):
+        with self.lock:
+            self._is_swing = bool(value)
+
+    @property
+    def frame_time(self):
+        with self.lock:
+            return self._frame_time
+
+    @property
+    def processed_version(self):
+        with self.lock:
+            return self._processed_version
+
+    def snapshot(self):
+        """原子读取当前视觉状态快照，消除跨线程半更新竞态"""
+        with self.lock:
+            return {
+                'version': self._processed_version,
+                'frame_time': self._frame_time,
+                'start_fish': self._start_fish,
+                'start_kill': self._start_kill,
+                'force': self._force,
+                'cy_progress': self._cy_progress,
+                'marker': self._marker,
+                'is_swing': self._is_swing,
+                'hook_pointer': self._hook_pointer,
+                'hook_zones': list(self._hook_zones),
+                'hook_x': self._hook_x,
+                'kill_res': list(self._kill_res) if self._kill_res else [],
+            }
 
     def check_image(self, image, ck_img, t):
         return check_image(image, ck_img, t)
@@ -200,7 +321,7 @@ class Fish:
         return (idx.max() + 1) / val.shape[1] if len(idx) else 0.0
 
     def _find_marker(self, image, tl, br):
-        """找张力条上的竖针（爆发点，张力到此即断线）：一列明显偏暗、右侧几列偏亮。返回相对位置 0~1 或 None"""
+        """找张力条上的竖针（爆发点）：一列明显偏暗、右侧几列偏亮。返回相对位置 0~1 或 None"""
         roi = image[tl[1]:br[1], tl[0]:br[0]]
         if roi.ndim != 3:
             return None
@@ -213,12 +334,25 @@ class Fish:
     def detect_force(self, image):
         """鱼线张力（0~1），同时更新爆发点位置 self.marker"""
         if self.marker is None:
-            self.marker = self._find_marker(image, self.force_tl, self.force_br)
+            mk = self._find_marker(image, self.force_tl, self.force_br)
+            if mk is not None:
+                self.marker = mk
         return self._bar_fill(image, self.force_tl, self.force_br)
 
     def detect_ciyu(self, image):
-        """刺鱼（爆发）进度（0~1）"""
-        return self._bar_fill(image, self.cy_tl, self.cy_br)
+        """刺鱼（爆发）进度（0~1）：彩色帧使用橙黄色 HSV 掩码抗白光闪烁，灰度帧回退亮度法"""
+        roi = image[self.cy_tl[1]:self.cy_br[1], self.cy_tl[0]:self.cy_br[0]]
+        if roi.size == 0:
+            return 0.0
+        if roi.ndim != 3:
+            return self._bar_fill(image, self.cy_tl, self.cy_br)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        h = hsv.shape[0]
+        mid = hsv[int(h * 0.20):max(int(h * 0.20) + 1, int(h * 0.85))]
+        mask = cv2.inRange(mid, (5, 85, 170), (38, 255, 255))
+        lit = (mask > 0).mean(axis=0) >= 0.40
+        idx = np.where(lit)[0]
+        return float((idx.max() + 1) / mid.shape[1]) if len(idx) else 0.0
 
     def detect_finish(self, image):
         """是否处于遛鱼中：左上角出现沙漏图标。
@@ -231,17 +365,22 @@ class Fish:
         found, x, y = self.check_image(roi, self.finish_image, 0.75)
         return bool(found and x < w * 0.22)
 
-    def detect_kill(self, image):
-        """是否进入斩杀（方向按钮）界面（仅搜索斩杀区 ROI，避免全图模板匹配拖慢帧率）"""
+    def _kill_roi_gray(self, image):
+        """裁出斩杀区灰度图（支持传入 BGR 或已转好的灰度图）"""
         h, w = image.shape[:2]
         x0 = max(0, self.kill_tl[0] - 8)
         y0 = max(0, self.kill_tl[1] - 8)
         x1 = min(w, self.kill_br[0] + 8)
         y1 = min(h, self.kill_br[1] + 8)
         roi = image[y0:y1, x0:x1]
-        if roi.shape[0] < self.kill_image.shape[0] or roi.shape[1] < self.kill_image.shape[1]:
-            roi = image
-        return bool(self.check_image(roi, self.kill_image, 0.75)[0])
+        if roi.ndim == 3:
+            return cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        return roi
+
+    def detect_kill(self, image):
+        """是否进入斩杀（方向按钮）界面：用 8 模板多峰 NMS 检测是否出现 ≥3 个按钮"""
+        seq = self.match_kill(image, conf=max(0.58, self.kill_match.conf - 0.05))
+        return len(seq) >= 3
 
     def detect_swing(self, image):
         """摆动提示是否点亮（黄色）"""
@@ -259,10 +398,11 @@ class Fish:
         if self.sets['debug']:
             try:
                 cv2.rectangle(image, self.force_tl, self.force_br, (255, 0, 0), 2)
-                if self.marker is not None:
-                    mx = int(self.force_tl[0] + self.marker * (self.force_br[0] - self.force_tl[0]))
+                mk = self.marker
+                if mk is not None:
+                    mx = int(self.force_tl[0] + mk * (self.force_br[0] - self.force_tl[0]))
                     cv2.line(image, (mx, self.force_tl[1]), (mx, self.force_br[1]), (0, 0, 255), 2)
-                cv2.putText(image, f'force {self._force:.2f}  cy {self._cy_progress:.2f}', self.force_tl,
+                cv2.putText(image, f'force {self.force:.2f}  cy {self.cy_progress:.2f}', self.force_tl,
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 cv2.imshow('debug', image)
                 cv2.waitKey(1)
@@ -297,7 +437,7 @@ class Fish:
         self._frame_event.set()
 
     def process_frame(self):
-        """逐帧处理线程：事件唤醒零抖动 + 按阶段按需计算降 CPU"""
+        """逐帧处理线程：事件唤醒零抖动 + 按阶段按需计算降 CPU + 原子更新状态"""
         count = 0
         last_version = -1
         while self.running:
@@ -312,50 +452,71 @@ class Fish:
                     continue
                 last_version = version
                 count += 1
-                if count % 2 == 1:
-                    start_fish = self.detect_finish(image)
-                    # 斩杀只会在遛鱼或刚结束遛鱼时出现，等待咬钩阶段跳过以省 CPU
-                    start_kill = self.detect_kill(image) if (start_fish or self._start_fish or self._start_kill) else False
-                    with self.lock:
-                        self._start_fish = start_fish
-                        if start_kill and not self._start_kill:
-                            self._kill_res = []
-                        self._start_kill = start_kill
 
-                gray = None
-                if self._start_fish:
-                    force = self.detect_force(image)
-                    cy = self.detect_ciyu(image)
-                    with self.lock:
-                        self._force = force
-                        self._cy_progress = cy
-                    self.hook_pointer = None
-                    self.hook_zones = []
-                    self.hook_x = None
+                with self.lock:
+                    cur_fish = self._start_fish
+                    cur_kill = self._start_kill
+                    cur_force = self._force
+                    cur_cy = self._cy_progress
+                    cur_swing = self._is_swing
+                    cur_kill_res = self._kill_res
+                    cur_ptr = self._hook_pointer
+                    cur_zones = self._hook_zones
+                    cur_hx = self._hook_x
+
+                kill_seq = None
+                if count % 2 == 1:
+                    cur_fish = self.detect_finish(image)
+                    # 斩杀只会在遛鱼或刚结束遛鱼时出现，等待咬钩阶段跳过以省 CPU
+                    if cur_fish or self._start_fish or cur_kill:
+                        kill_seq = self.match_kill(image)
+                        cur_kill = len(kill_seq) >= 3
+                        cur_kill_res = kill_seq if cur_kill else []
+                    else:
+                        cur_kill = False
+                        cur_kill_res = []
+
+                swing_updated = False
+                if cur_fish:
+                    cur_force = self.detect_force(image)
+                    cur_cy = self.detect_ciyu(image)
+                    cur_ptr, cur_zones, cur_hx = None, [], None
                     if self.swing_check:
                         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                         self.locate_swing(gray)
                     if not self.swing_check and count % 5 == 0:
-                        self.is_swing = self.detect_swing(image)
-                        with self.lock:
-                            self._start_fish = self._start_fish or self.is_swing
+                        cur_swing = self.detect_swing(image)
+                        swing_updated = True
+                        cur_fish = cur_fish or cur_swing
                 else:
-                    ptr, zones, x_span = read_gauge_detail(image)
-                    self.hook_pointer = ptr
-                    self.hook_zones = zones
-                    self.hook_x = x_span
-                    if zones and cap_t - self._last_hook_snap >= 0.15:
+                    cur_swing = False
+                    swing_updated = True
+                    cur_ptr, cur_zones, cur_hx = read_gauge_detail(image)
+                    if cur_zones and cap_t - self._last_hook_snap >= 0.15:
                         self._last_hook_snap = cap_t
                         self._recent_hook_frames.append((cap_t, image.copy()))
 
+                if cur_kill and kill_seq is None:
+                    kill_seq = self.match_kill(image)
+                    if len(kill_seq) >= 3:
+                        cur_kill_res = kill_seq
+
+                ft = cap_t if cap_t > 0 else time.perf_counter()
+                with self.lock:
+                    self._start_fish = cur_fish
+                    self._start_kill = cur_kill
+                    self._force = cur_force
+                    self._cy_progress = cur_cy
+                    if swing_updated:
+                        self._is_swing = cur_swing
+                    self._kill_res = cur_kill_res
+                    self._hook_pointer = cur_ptr
+                    self._hook_zones = cur_zones
+                    self._hook_x = cur_hx
+                    self._frame_time = ft
+                    self._processed_version = version
+
                 self.debug_frame(image)
-                if self._start_kill:
-                    if gray is None:
-                        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                    with self.lock:
-                        self._kill_res = self.match_kill(gray)
-                self.frame_time = cap_t if cap_t > 0 else time.perf_counter()
-                self.processed_version = version
                 if count > 60:
                     count = 0
             except Exception as e:
@@ -374,27 +535,17 @@ class Fish:
                                         round(int(res[2] + self.swing_size[1] // 2) / self.region[1], 4))
                 print(self.swing_coord, self.region[0])
 
-    def match_kill(self, image):
-        """霍夫圆检测出所有按钮圆心，再逐个识别按钮；识别数量与圆数不一致时逐步放宽置信度重试，超时 6 秒返回 None"""
-        roi = image[self.kill_tl[1]:self.kill_br[1], self.kill_tl[0]:self.kill_br[0]]
-        _, thresh = cv2.threshold(roi, 100, 255, cv2.THRESH_BINARY)
-        min_radius = round(self.kill_size[1] / 2 - 5)
-        max_radius = round(self.kill_size[1] / 2 + 5)
-        circles = cv2.HoughCircles(thresh, cv2.HOUGH_GRADIENT, 1, 40, param1=50, param2=20,
-                                   minRadius=min_radius, maxRadius=max_radius)
-        if circles is None:
-            return None
-        num = circles.shape[1]
-        result = self.kill_match.match(roi, circles[0])
-        start = time.perf_counter()
-        while len(result) != num:
-            result = self.kill_match.match(roi, circles[0])
-            if len(result) == num and len(result) > 3:
-                return result
-            self.down_conf()
-            if time.perf_counter() - start > 6:
-                return None
-        return result
+    def match_kill(self, image, conf=None):
+        """8 模板多峰 NMS 斩杀序列识别：单帧直接返回按 x 排序的按钮序列，不再阻塞线程"""
+        roi_gray = self._kill_roi_gray(image)
+        base_conf = float(self.kill_match.conf if conf is None else conf)
+        res = self.kill_match.match_roi(roi_gray, conf=base_conf)
+        # 若刚略低于阈值导致漏检（仅识别到 1~2 个），温和放宽一次再检
+        if 0 < len(res) < 3 and base_conf > 0.56:
+            res2 = self.kill_match.match_roi(roi_gray, conf=max(0.54, base_conf - 0.06))
+            if len(res2) >= len(res):
+                res = res2
+        return res
 
     def down_conf(self):
         self.kill_match.down_conf()

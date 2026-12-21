@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""统一采集入口：根据 capture_mode 自动选择最优后端（MuMu 原生直采 → 窗口直采 → scrcpy）。"""
-from backends import MuMuIPCBackend, ScrcpyBackend, WindowCaptureBackend
+"""统一采集入口：根据 capture_mode 自动选择最优后端（MuMu 原生直采 → 雷电直采 → 通用窗口直采 → scrcpy）。"""
+from backends import LDPlayerBackend, MuMuIPCBackend, ScrcpyBackend, WindowCaptureBackend
 
 BACKENDS = {
     'mumu_ipc': MuMuIPCBackend,
+    'ldplayer': LDPlayerBackend,
     'window': WindowCaptureBackend,
     'scrcpy': ScrcpyBackend,
 }
 
-AUTO_ORDER = ('mumu_ipc', 'window', 'scrcpy')
+AUTO_ORDER = ('mumu_ipc', 'ldplayer', 'window', 'scrcpy')
 
 
 class Capture:

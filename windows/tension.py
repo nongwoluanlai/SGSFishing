@@ -25,8 +25,9 @@ class TensionController:
     CALIB_GAP = 0.06         # 首竿标定阶段点击间隔
     CALIB_TIMEOUT = 0.55     # 标定最长耗时（秒）
 
-    def __init__(self, ceiling=0.82, min_interval=0.018):
+    def __init__(self, ceiling=0.82, min_interval=0.018, centered=False):
         self.min_interval = min_interval
+        self.centered = bool(centered)
         # 模型参数（按 MuMu 实测先验初始化，跨多竿保留并在线更新）
         self.g = 0.020       # 每次点击增加的张力（实测约 0.018~0.022）
         self.d = 0.18        # 比例衰减系数 dx/dt = -d*x（实测约 0.15~0.22/s）
@@ -55,6 +56,8 @@ class TensionController:
             self.n_gain = max(self.n_gain, 1)
         if 'L' in adaptive:
             self.n_lat = max(self.n_lat, 1)
+        if self.n_gain > 0 and self.n_lat > 0:
+            self.calib_done = True
 
     def reset(self, ceiling):
         """每一竿开始时调用；已学到的 g / d / L 保留"""
@@ -69,6 +72,7 @@ class TensionController:
         self.t_start = time.perf_counter()
         self.max_force = 0.0
         self.disturb_t = -1e9          # 最近一次外部扰动的时刻
+        self._surge_until = -1e9       # 单帧骤升短暂冷静截止时刻
         self.was_above = False
         self.overshoots = 0
         self.n_clicks = 0
@@ -163,6 +167,9 @@ class TensionController:
         if self.frames and force >= 0.99 and self.frames[-1][1] < 0.90:
             self.disturb_t = t
             return
+        # 逼近上限时发生单帧骤升（如鱼突然发力外拉）：短暂冷静 0.14s，防止叠加点击冲破断线
+        if self.frames and (force - self.frames[-1][1]) > 0.12 and force >= min(self.ceiling - 0.04, 0.90):
+            self._surge_until = max(self._surge_until, t + 0.14)
         self.frames.append((t, force))
         if force > self.max_force:
             self.max_force = force
@@ -220,6 +227,8 @@ class TensionController:
         """现在是否可以点击一次"""
         if not self.frames:
             return False
+        if now < self._surge_until:
+            return False
         if not self.calib_done:
             if self.first_click is not None and self.n_clicks >= self.CALIB_CLICKS:
                 return False
@@ -228,8 +237,11 @@ class TensionController:
             if self.frames[-1][1] + 0.12 > self.ceiling:
                 return False
             return True
+        if self.frames[-1][1] >= 0.96:
+            return False
         pred = self.predict(now)
-        if pred + self.g_hi > self.ceiling:
+        margin = (0.5 * self.g) if self.centered else self.g_hi
+        if pred + margin > self.ceiling:
             return False
         # 比例 + 前馈保持速率：低于上限时快点拉升，接近上限时平滑稳住
         err = max(0.0, self.ceiling - pred)

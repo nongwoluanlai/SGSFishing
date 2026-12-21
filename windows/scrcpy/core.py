@@ -95,7 +95,7 @@ class Client:
         self.resolution = struct.unpack('>HH', resolution)
         self.__video_socket.setblocking(False)
 
-    def __deploy_server(self):
+    def __deploy_server(self, force_google_encoder: bool = True):
         '''
         Deploy server to android device
         '''
@@ -105,10 +105,13 @@ class Client:
         commands = [f'CLASSPATH=/data/local/tmp/{jar_name}', 'app_process', '/', 'com.genymobile.scrcpy.Server', '2.4',
                     'log_level=info', f'max_size={self.max_width}', f'max_fps={self.max_fps}',
                     f'video_bit_rate={self.bitrate}',
-                    f'video_encoder={self.encoder_name}' if self.encoder_name else 'video_encoder=OMX.google.h264.encoder',
                     f'video_codec={self.codec_name}' if self.codec_name else 'video_codec=h264',
                     'tunnel_forward=true', 'send_frame_meta=false', 'control=true', 'audio=false',
                     'show_touches=false', 'stay_awake=false', 'power_off_on_close=false', 'clipboard_autosync=false']
+        if self.encoder_name:
+            commands.append(f'video_encoder={self.encoder_name}')
+        elif force_google_encoder:
+            commands.append('video_encoder=OMX.google.h264.encoder')
         self.__server_stream = self.device.shell(commands, stream=True)
         self.__server_stream.read(10)
 
@@ -121,8 +124,16 @@ class Client:
             daemon_threaded: Run stream loop in a daemon thread to avoid blocking
         '''
         assert self.alive is False
-        self.__deploy_server()
-        self.__init_server_connection()
+        try:
+            self.__deploy_server(force_google_encoder=(self.encoder_name is None))
+            self.__init_server_connection()
+        except ConnectionError:
+            if self.encoder_name is not None:
+                raise
+            # 部分雷电 / Android 12+ 镜像没有 OMX.google.h264.encoder，回退为服务端自动选择编码器
+            self.stop()
+            self.__deploy_server(force_google_encoder=False)
+            self.__init_server_connection()
         self.alive = True
         self.__send_to_listeners(EVENT_INIT)
         if threaded or daemon_threaded:

@@ -220,7 +220,14 @@ def test_hook_gauge():
           and t_low.due(fire_at) == 'perfect' and 212 <= land_low <= 238,
           f'fire_at={fire_at} land={land_low:.1f}')
 
-    from backends import _choose_mumu_index
+    from backends import (
+        _ScaledControl,
+        _choose_ldplayer_instance,
+        _choose_mumu_index,
+        _ldplayer_candidate_serials,
+        _parse_ldconsole_list2,
+        _parse_wm_size,
+    )
     insts = [
         {'index': '0', 'is_android_started': False, 'adb_port': 16384},
         {'index': '1', 'is_android_started': True, 'adb_port': 16416},
@@ -228,6 +235,56 @@ def test_hook_gauge():
     check('MuMu 实例匹配：精确端口与默认端口回退',
           _choose_mumu_index(insts, 16416) == 1 and _choose_mumu_index(insts, 7555) == 1
           and _choose_mumu_index(insts, 5555) is None)
+
+    ld_raw = (
+        '0,雷电模拟器,1001,2001,1,3001,4001,800,450,160\n'
+        '1,雷电模拟器-1,1002,2002,0,0,0,800,450,160\n'
+        '2,雷电模拟器-2,1003,2003,1,3003,4003,1280,720,240\n'
+    )
+    ld_insts = _parse_ldconsole_list2(ld_raw)
+    check('雷电 list2 解析：实例数、状态、句柄与端口',
+          len(ld_insts) == 3 and ld_insts[0]['bind_hwnd'] == 2001 and ld_insts[0]['adb_port'] == 5555
+          and ld_insts[0]['emulator_serial'] == 'emulator-5554'
+          and ld_insts[1]['is_android_started'] is False
+          and ld_insts[2]['adb_port'] == 5559 and ld_insts[2]['width'] == 1280)
+    check('雷电实例匹配：支持 5555/5554/多开 5559 与端口隔离',
+          _choose_ldplayer_instance(ld_insts, 5555)['index'] == 0
+          and _choose_ldplayer_instance(ld_insts, 5554)['index'] == 0
+          and _choose_ldplayer_instance(ld_insts, 5559)['index'] == 2
+          and _choose_ldplayer_instance(ld_insts, 5557) is None
+          and _choose_ldplayer_instance(ld_insts, 16384) is None)
+    check('雷电单实例默认端口回退（7555 也能自动命中唯一运行中的雷电）',
+          _choose_ldplayer_instance([ld_insts[0]], 7555)['index'] == 0)
+    check('雷电 ADB 候选序列号同时包含 ip:port 与 emulator-xxxx',
+          _ldplayer_candidate_serials('127.0.0.1', 5555) == ['127.0.0.1:5555', 'emulator-5554']
+          and _ldplayer_candidate_serials('127.0.0.1', 5554) == ['emulator-5554', '127.0.0.1:5555']
+          and _ldplayer_candidate_serials('127.0.0.1', 5559) == ['127.0.0.1:5559', 'emulator-5558']
+          and _ldplayer_candidate_serials('127.0.0.1', 16384) == ['127.0.0.1:16384'])
+    check('wm size 分辨率解析与横屏对齐',
+          _parse_wm_size('Physical size: 720x1280\n', (800, 450)) == (1280, 720)
+          and _parse_wm_size('Physical size: 1080x1920\nOverride size: 450x800\n', (800, 450)) == (800, 450))
+
+    class _RecCtrl:
+        def __init__(self):
+            self.calls = []
+        def touch(self, x, y, action=0, touch_id=1):
+            self.calls.append(('touch', x, y, action, touch_id))
+        def swipe(self, sx, sy, ex, ey, step=5):
+            self.calls.append(('swipe', sx, sy, ex, ey, step))
+
+    rec = _RecCtrl()
+    sc_ctrl = _ScaledControl(rec, (800, 450), lambda: (160, 90))
+    sc_ctrl.touch(400, 225, 0, 1)
+    sc_ctrl.touch(800, 450, 1, 1)
+    sc_ctrl.swipe(400, 300, 400, 150, 5)
+    check('触控坐标缩放：800x450 → 160x90 精确映射且不越界',
+          rec.calls == [('touch', 80, 45, 0, 1), ('touch', 159, 89, 1, 1), ('swipe', 80, 60, 80, 30, 1)],
+          str(rec.calls))
+    rec2 = _RecCtrl()
+    adb_ctrl = _ScaledControl(rec2, (800, 450), (1280, 720))
+    adb_ctrl.touch(400, 225, 0, 1)
+    check('触控坐标缩放：800x450 → 1280x720 放大映射',
+          rec2.calls == [('touch', 640, 360, 0, 1)], str(rec2.calls))
 
 
 # ---------------------------------------------------------------- 遛鱼画面识别
@@ -263,7 +320,7 @@ def test_fish_vision():
         bar[27:34, 248:556] = 255
         check('只有上下描边亮不算填充', fish._bar_fill(bar, fish.force_tl, fish.force_br) == 0.0)
 
-        # 斩杀按钮识别（合成 8 个按钮）
+        # 斩杀按钮识别（8 模板多峰 NMS：含完整 8 键及不含 up 键的 4 键组合）
         from cv_utils import cv_imread, get_path
         tpl = {n: cv2.resize(cv_imread(get_path('assets/' + n + '.png')), (40, 40)) for n in
                ('u', 'd', 'l', 'r', 'feng', 'huo', 'lei', 'dian')}
@@ -275,6 +332,12 @@ def test_fish_vision():
         res = fish.match_kill(gray)
         check('match_kill 识别 8 个按钮（按 x 排序）',
               res == ['up', 'down', 'left', 'right', 'feng', 'huo', 'lei', 'dian'], str(res))
+
+        frame2 = np.full((448, 800, 3), (60, 40, 40), dtype=np.uint8)
+        for i, n in enumerate(('d', 'l', 'feng', 'huo')):
+            frame2[70:110, 180 + i * 90:220 + i * 90] = tpl[n]
+        check('detect_kill 在不含 up 箭头时也能正确触发斩杀',
+              fish.detect_kill(frame2) is True and fish.match_kill(frame2) == ['down', 'left', 'feng', 'huo'])
     finally:
         fish.stop()
 
@@ -381,6 +444,14 @@ def test_tension_controller():
           abs(c2.max_force - 0.78) < 1e-9 and abs(c2.g_hi - 0.03125) < 1e-6,
           f'max={c2.max_force} g_hi={c2.g_hi:.5f}')
 
+    # 逼近上限时发生单帧骤升 > 0.12：进入 0.14s 冷静期停手
+    c3 = TensionController(ceiling=0.86, centered=True)
+    c3.load_model({'g': 0.025, 'd': 0.18, 'L': 0.12, 'L_mean': 0.12})
+    c3.on_frame(1.00, 0.70)
+    c3.on_frame(1.03, 0.85)
+    check('单帧骤升触发短暂冷静期停手，过后恢复',
+          c3.allow(1.08) is False and c3.allow(1.20) is True)
+
 
 def test_adaptive_ceiling():
     from tension import AdaptiveCeiling
@@ -410,6 +481,7 @@ def test_config():
           and all(f['type'] in ('number', 'bool', 'point', 'select') for f in meta['fields']))
     check('配置：采集方式下拉选项校验',
           config.sanitize({'capture_mode': 'mumu_ipc'})['capture_mode'] == 'mumu_ipc'
+          and config.sanitize({'capture_mode': 'ldplayer'})['capture_mode'] == 'ldplayer'
           and config.sanitize({'capture_mode': 'invalid'})['capture_mode'] == 'auto')
     dirty = config.sanitize({'port': '16384', 'progress_tracking': '0.75', 'auto_tune': 'false',
                              'click': ['0.85', 0.8075], 'key': 'legacy', 'machine_id': 'x', 'kp': 50,
@@ -501,18 +573,13 @@ def test_ui_api():
         m = json.loads(body)
         check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == '2026-11-29')
         check('接口：标题包含乱来版标识', '乱来版' in ui.APP_NAME)
-        code, body, _ = _http('GET', '/api/gate', token)
-        g = json.loads(body)
-        check('接口：首次启动未解锁且不预填口令', code == 200 and g['unlocked'] is False
-              and g.get('saved_code') == '' and 'wangpan.594169.xyz' in g['ad_url'])
-        code, body, _ = _http('POST', '/api/gate/unlock', token, {'code': 'wrong'})
-        check('接口：错误口令被拒绝', code == 200 and json.loads(body)['ok'] is False and not app.is_unlocked())
-        code, body, _ = _http('POST', '/api/gate/unlock', token, {'code': 'nwll'})
-        check('接口：正确口令 nwll 解锁并持久化', code == 200 and json.loads(body)['ok'] is True
-              and app.is_unlocked() and ui.FishingApp().is_unlocked())
-        code, body, _ = _http('GET', '/api/gate', token)
-        g2 = json.loads(body)
-        check('接口：解锁后下次启动自动返回预填口令', code == 200 and g2['unlocked'] is True and g2.get('saved_code') == 'nwll')
+        code, body, _ = _http('GET', '/api/emulators', token)
+        emu_res = json.loads(body)
+        check('接口：扫描模拟器接口返回列表', code == 200 and emu_res.get('ok') is True and isinstance(emu_res.get('emulators'), list))
+        code, body, _ = _http('POST', '/api/settings', token, {'settings': dict(app.settings, progress_tracking=0.92, auto_tune=False)})
+        code, body, _ = _http('GET', '/api/state', token)
+        check('接口：关闭自动调参时上限严格等于用户设定值（支持 > 0.88）', json.loads(body)['ceiling'] == 0.92)
+        code, body, _ = _http('POST', '/api/settings/defaults', token)
         code, body, _ = _http('POST', '/api/stop', token, {})
         check('接口：POST /api/stop 正常响应', code == 200 and json.loads(body)['ok'] is True)
         app.log('测试日志行', 'app')
@@ -562,7 +629,6 @@ def main():
     print('=' * 60)
     tmp = tempfile.mkdtemp()
     os.environ['FISHING_CONFIG'] = os.path.join(tmp, 'selftest_config.yaml')
-    os.environ['FISHING_GATE_FILE'] = os.path.join(tmp, 'selftest_gate.json')
     test_imports()
     test_assets()
     test_coordinate()

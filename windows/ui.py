@@ -15,13 +15,12 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 
 import config
+from backends import discover_emulators
 from capture import Capture
 from cv_utils import get_path
 from exit import EscMonitor
@@ -36,18 +35,6 @@ STATIC_FILES = {
     '/app.css': ('app.css', 'text/css; charset=utf-8'),
     '/app.js': ('app.js', 'application/javascript; charset=utf-8'),
 }
-
-GATE_CODE = 'nwll'
-AD_URL = 'https://wangpan.594169.xyz/?search=乱来版'
-AD_URL_OPEN = 'https://wangpan.594169.xyz/?search=' + urllib.parse.quote('乱来版')
-
-
-def _gate_path():
-    env = os.environ.get('FISHING_GATE_FILE')
-    if env:
-        return env
-    base = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
-    return os.path.join(base, 'SGSFishing', 'gate.json')
 
 
 FINISH_MESSAGES = {
@@ -104,6 +91,7 @@ class Session(threading.Thread):
         self.runner = None
         self.fish = None
         self.cap = None
+        self.esc_monitor = None
         self.reason = None
         self.error = None
 
@@ -123,7 +111,8 @@ class Session(threading.Thread):
         app, settings = self.app, self.settings
         try:
             if self.kind == 'fishing':
-                EscMonitor(settings, on_trigger=self._on_esc).start()
+                self.esc_monitor = EscMonitor(settings, on_trigger=self._on_esc)
+                self.esc_monitor.start()
             app.set_status('connecting', '正在连接模拟器…' if self.kind == 'fishing' else '正在连接模拟器（仅预览）…')
             fish = Fish(settings)
             self.fish = fish
@@ -166,6 +155,12 @@ class Session(threading.Thread):
             self._teardown()
 
     def _teardown(self):
+        try:
+            if self.esc_monitor is not None:
+                self.esc_monitor.stop()
+                self.esc_monitor = None
+        except Exception as e:  # noqa: BLE001
+            self.app.log(f'停止 ESC 监听时出错：{e}', 'err')
         try:
             if self.fish is not None:
                 self.fish.stop()
@@ -290,40 +285,9 @@ class FishingApp:
         self.log(f'连接成功，画面 {region[0]}x{region[1]}')
         return {'ok': True, 'resolution': region}
 
-    # ---------- 启动口令门禁与外链 ----------
-    def is_unlocked(self):
-        path = _gate_path()
-        try:
-            if not os.path.exists(path):
-                return False
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            return bool(isinstance(data, dict) and data.get('unlocked'))
-        except Exception:  # noqa: BLE001
-            return False
-
-    def gate_payload(self):
-        unlocked = self.is_unlocked()
-        return {'unlocked': unlocked, 'saved_code': GATE_CODE if unlocked else '', 'ad_url': AD_URL}
-
-    def unlock(self, code):
-        if str(code or '').strip().lower() != GATE_CODE:
-            return {'ok': False, 'error': '口令不正确，请关注公众号「弄倭乱来」发送「鱼」获取'}
-        path = _gate_path()
-        try:
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(path, 'w', encoding='utf-8') as f:
-                json.dump({'unlocked': True, 'at': time.strftime('%Y-%m-%d %H:%M:%S')}, f, ensure_ascii=False)
-        except Exception as e:  # noqa: BLE001
-            return {'ok': False, 'error': f'保存验证状态失败：{e}'}
-        self.log('口令验证通过，已永久解锁')
-        return {'ok': True, 'unlocked': True}
-
-    def open_ad_url(self):
-        webbrowser.open(AD_URL_OPEN)
-        return {'ok': True, 'url': AD_URL}
+    def scan_emulators(self):
+        items = discover_emulators()
+        return {'ok': True, 'emulators': items}
 
     def stop(self, kind=None):
         s = self.session
@@ -366,18 +330,23 @@ class FishingApp:
                 st['pred'] = round(max(0.0, float(ctl.predict(time.perf_counter()))), 3)
         else:
             adaptive = self.settings.get('adaptive') if isinstance(self.settings.get('adaptive'), dict) else None
-            saved = adaptive.get('ceiling') if adaptive and self.settings.get('auto_tune', True) else None
-            st['ceiling'] = round(float(AdaptiveCeiling(self.settings.get('progress_tracking', 0.85), saved).ceiling), 3)
+            nominal = float(self.settings.get('progress_tracking', 0.85))
+            if self.settings.get('auto_tune', True):
+                saved = adaptive.get('ceiling') if adaptive else None
+                st['ceiling'] = round(float(AdaptiveCeiling(nominal, saved).ceiling), 3)
+            else:
+                st['ceiling'] = round(min(max(nominal, AdaptiveCeiling.FLOOR), 0.95), 3)
             st['model'] = {k: adaptive.get(k) for k in ('g', 'd', 'L')} if adaptive else {}
             st['calibrated'] = bool(adaptive and 'L' in adaptive)
         if fish is not None and self.settings.get('region'):
-            st['fishing'] = bool(fish.start_fish)
+            snap = fish.snapshot()
+            st['fishing'] = bool(snap['start_fish'])
             # 只有遛鱼中（左上角有沙漏）时才有张力条，其它画面不显示读数
-            st['tension'] = round(float(fish.force), 3) if st['fishing'] else None
-            st['burst'] = round(float(fish.cy_progress), 3) if st['fishing'] else None
-            st['kill'] = bool(fish.start_kill)
-            st['pointer'] = None if fish.hook_pointer is None else round(float(fish.hook_pointer), 1)
-            st['marker'] = None if fish.marker is None else round(float(fish.marker), 3)
+            st['tension'] = round(float(snap['force']), 3) if st['fishing'] else None
+            st['burst'] = round(float(snap['cy_progress']), 3) if st['fishing'] else None
+            st['kill'] = bool(snap['start_kill'])
+            st['pointer'] = None if snap['hook_pointer'] is None else round(float(snap['hook_pointer']), 1)
+            st['marker'] = None if snap['marker'] is None else round(float(snap['marker']), 3)
             t, v, fps = self._fps
             version = fish.frame_version
             if v > version:                       # 换了新的会话：重新统计
@@ -403,6 +372,7 @@ class FishingApp:
             return None
         with fish.image_lock:
             vis = fish.image.copy()
+        snap = fish.snapshot()
         w, h = self.settings['region']
         try:
             if fish.force_tl is not None:
@@ -410,26 +380,26 @@ class FishingApp:
                                       (fish.cy_tl, fish.cy_br, (245, 158, 11)),
                                       (fish.kill_tl, fish.kill_br, (248, 113, 113))):
                     cv2.rectangle(vis, tuple(tl), tuple(br), color, 1)
-                if fish.marker is not None:
-                    mx = int(fish.force_tl[0] + fish.marker * (fish.force_br[0] - fish.force_tl[0]))
+                if snap['marker'] is not None:
+                    mx = int(fish.force_tl[0] + snap['marker'] * (fish.force_br[0] - fish.force_tl[0]))
                     cv2.line(vis, (mx, fish.force_tl[1] - 4), (mx, fish.force_br[1] + 4), (56, 189, 248), 2)
                 for key, color in (('click', (45, 212, 191)), ('fish', (168, 85, 247))):
                     p = (round(w * self.settings[key][0]), round(h * self.settings[key][1]))
                     cv2.drawMarker(vis, p, color, cv2.MARKER_CROSS, 14, 2)
-                if fish.hook_zones:
-                    gx0, gx1 = fish.hook_x if fish.hook_x else (int(w * 0.31), int(w * 0.35))
+                if snap['hook_zones']:
+                    gx0, gx1 = snap['hook_x'] if snap['hook_x'] else (int(w * 0.31), int(w * 0.35))
                     gx0, gx1 = max(0, gx0 - 10), min(w - 1, gx1 + 10)
-                    for (a, b), color in zip(fish.hook_zones, ((45, 212, 191), (45, 212, 191))):
+                    for (a, b), color in zip(snap['hook_zones'], ((45, 212, 191), (45, 212, 191))):
                         cv2.line(vis, (gx0, int(a)), (gx1, int(a)), color, 2)
                         cv2.line(vis, (gx0, int(b)), (gx1, int(b)), color, 2)
-                    if fish.hook_pointer is not None:
-                        py = int(fish.hook_pointer)
+                    if snap['hook_pointer'] is not None:
+                        py = int(snap['hook_pointer'])
                         cv2.line(vis, (max(0, gx0 - 6), py), (min(w - 1, gx1 + 6), py), (248, 113, 113), 2)
                 if fish.swing_coord is not None:
                     cv2.rectangle(vis, tuple(fish.swing_coord[0]), tuple(fish.swing_coord[1]), (251, 191, 36), 1)
-            if fish.start_fish:
-                info = f'tension {fish.force:.2f}   burst {fish.cy_progress:.2f}'
-            elif fish.hook_pointer is not None:
+            if snap['start_fish']:
+                info = f"tension {snap['force']:.2f}   burst {snap['cy_progress']:.2f}"
+            elif snap['hook_pointer'] is not None:
                 info = 'hook gauge'
             else:
                 info = 'idle'
@@ -594,8 +564,8 @@ class FishingApp:
                     self._send(200, app.settings_payload())
                 elif path == '/api/manual':
                     self._send(200, MANUAL)
-                elif path == '/api/gate':
-                    self._send(200, app.gate_payload())
+                elif path == '/api/emulators':
+                    self._send(200, app.scan_emulators())
                 else:
                     self._send(404, {'ok': False, 'error': 'not found'})
 
@@ -638,10 +608,6 @@ class FishingApp:
                         app.stop('preview')
                         app.session.join(6)
                     self._send(200, app.test_connection(body.get('settings') or {}))
-                elif path == '/api/gate/unlock':
-                    self._send(200, app.unlock(body.get('code')))
-                elif path == '/api/open_url':
-                    self._send(200, app.open_ad_url())
                 elif path == '/api/settings':
                     self._send(200, app.update_settings(body.get('settings') or {}))
                 elif path == '/api/settings/save':
