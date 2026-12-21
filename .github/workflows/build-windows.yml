@@ -1,0 +1,67 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+    paths:
+      - 'windows/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+    inputs:
+      console:
+        description: 'Build with console window (for debugging)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+          cache-dependency-path: windows/requirements*.txt
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller -r windows/requirements.txt
+
+      - name: Run offline selftest
+        working-directory: windows
+        run: python tools/selftest.py
+
+      - name: Package SGSFishing.exe
+        working-directory: windows
+        run: |
+          if ("${{ inputs.console }}" -eq "true") {
+            python build.py --no-obfuscate --console
+          } else {
+            python build.py --no-obfuscate
+          }
+
+      - name: Verify packaged EXE (--selfcheck)
+        working-directory: windows
+        run: .\dist\SGSFishing.exe --selfcheck
+
+      - name: Upload SGSFishing.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SGSFishing-windows-exe
+          path: windows/dist/SGSFishing.exe
+          retention-days: 30
