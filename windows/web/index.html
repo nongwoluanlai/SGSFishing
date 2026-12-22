@@ -4,12 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>三国杀钓鱼助手</title>
+<title>三国杀助手</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
+    <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m17 7-3 7-7 3 3-7z"/></symbol>
+    <symbol id="i-bamboo" viewBox="0 0 24 24"><path d="M7 21 10 3M5 14l6 1M7 8l5 1M14 21l2-10M16 10q0-6 6-6-1 5-6 6ZM15 16l4 1"/></symbol>
     <symbol id="i-fish" viewBox="0 0 24 24"><path d="M3 12c2.5-4 6-6.2 10-6.2 4.6 0 8 3.2 8 6.2s-3.4 6.2-8 6.2c-4 0-7.5-2.2-10-6.2z"/><path d="M3 12l3.2-4.4M3 12l3.2 4.4"/><circle cx="17" cy="11" r="1.2" class="fill"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></symbol>
@@ -32,15 +34,23 @@
   </defs>
 </svg>
 
-<!-- 极简玻璃顶栏 -->
+<nav class="sidebar" aria-label="主导航">
+  <div class="brand">
+    <div class="brand-logo"><svg class="ic"><use href="#i-compass"/></svg></div>
+    <div><div class="brand-name">三国杀助手</div><span class="brand-ver" id="version">V2.0.0</span></div>
+  </div>
+  <h2>自动化模块</h2>
+  <button data-view="fishing" aria-current="page"><svg class="ic"><use href="#i-fish"/></svg><span>阿超钓鱼</span><i id="runningDot" class="nav-dot hidden"></i></button>
+  <button data-view="bamboo"><svg class="ic"><use href="#i-bamboo"/></svg><span>竹筹每日任务</span><i id="bambooRunningDot" class="nav-dot hidden"></i></button>
+  <h2>系统</h2>
+  <button data-view="settings"><svg class="ic"><use href="#i-sliders"/></svg><span>参数设置</span><i class="nav-dot hidden" id="unsavedDot" title="有未保存修改"></i></button>
+  <button data-view="manual"><svg class="ic"><use href="#i-book"/></svg><span>使用说明</span></button>
+  <button class="quit-btn" id="btnQuit"><svg class="ic"><use href="#i-power"/></svg>退出程序</button>
+</nav>
+
 <header class="topbar">
   <div class="topbar-left">
-    <div class="brand">
-      <div class="brand-logo"><svg class="ic"><use href="#i-fish"/></svg></div>
-      <div class="brand-name">三国杀钓鱼助手</div>
-      <span class="brand-ver" id="version">V1.3.0</span>
-    </div>
-
+    <h1 id="viewTitle">阿超钓鱼</h1>
     <div class="status-pill" id="statusPill">
       <span class="dot"></span>
       <span id="statusText">就绪</span>
@@ -51,26 +61,16 @@
     <span class="status-msg" id="statusMessage"></span>
   </div>
 
-  <div class="topbar-right">
-    <button type="button" class="btn ghost sm" id="btnOpenSettings" title="打开全部参数设置">
-      <svg class="ic"><use href="#i-sliders"/></svg>
-      <span>设置</span>
-      <i class="nav-dot hidden" id="unsavedDot"></i>
-    </button>
-    <button type="button" class="btn ghost sm" id="btnOpenManual" title="查看使用说明">
-      <svg class="ic"><use href="#i-book"/></svg>
-      <span>说明</span>
-    </button>
-    <span class="v-div"></span>
-    <button type="button" class="btn ghost icon-only quit-btn" id="btnQuit" title="退出程序">
-      <svg class="ic"><use href="#i-power"/></svg>
-    </button>
-  </div>
+  <fieldset class="topbar-right" id="connection" aria-label="模拟器连接">
+    <select id="emuSelect" class="m-select" aria-label="目标模拟器"></select>
+    <span class="mono-meta" id="quickPortText"></span>
+    <button class="btn soft sm" id="btnScanEmu">扫描</button>
+    <button class="btn primary sm" id="btnTest" title="仅采集画面，不点击游戏">测试连接</button>
+  </fieldset>
 </header>
 
-<!-- 主工作区：上方两栏（实时画面+张力 | 主控+战绩），最下方通栏运行日志 -->
 <main class="shell">
-  <div class="top-grid">
+  <div class="top-grid" id="view-fishing">
     <!-- 左列：实时画面 + 线性张力监控 -->
     <div class="col-left">
       <section class="m-card preview-card">
@@ -141,19 +141,8 @@
     <!-- 右列：核心主控 + 本轮战绩 -->
     <div class="col-right">
       <section class="m-card control-card" id="quickPanel">
+        <h2 class="card-title">钓鱼控制</h2>
         <div class="quick-body">
-          <!-- 目标模拟器 -->
-          <div class="q-block">
-            <div class="q-head">
-              <label class="field-k" for="emuSelect">目标模拟器</label>
-              <span class="mono-meta" id="quickPortText">端口 7555</span>
-            </div>
-            <div class="emu-row">
-              <select id="emuSelect" class="m-select"></select>
-              <button type="button" class="btn soft sm" id="btnScanEmu">扫描</button>
-            </div>
-          </div>
-
           <!-- 张力上限 -->
           <div class="q-block">
             <div class="q-head">
@@ -189,7 +178,6 @@
 
         <!-- 启停操作按钮 -->
         <div class="action-row">
-          <button type="button" class="btn soft" id="btnTest" title="连接模拟器并采集画面，不点击游戏">测试连接</button>
           <button type="button" class="btn primary" id="btnStart">
             <svg class="ic"><use href="#i-play"/></svg><span>开始钓鱼</span>
           </button>
@@ -201,6 +189,7 @@
 
       <!-- 本轮战绩 -->
       <section class="m-card stats-card">
+        <h2 class="card-title">本轮战绩</h2>
         <div class="stats-grid">
           <div class="stat-col">
             <div class="stat-num" id="statCasts">0</div>
@@ -242,55 +231,59 @@
       </section>
     </div>
   </div>
-</main>
 
-<!-- 弹窗 1：完整参数设置 -->
-<div class="modal-mask hidden" id="settingsModal">
-  <div class="modal modal-lg">
-    <div class="modal-head">
-      <div>
-        <div class="modal-title">全部参数设置</div>
-        <div class="sub mono-meta" id="configPath"></div>
+  <section id="view-bamboo" class="hidden">
+    <div class="m-card overview">
+      <div class="card-head"><h2>竹筹每日任务</h2>
+        <div class="bamboo-actions">
+          <button class="btn primary" id="btnBamboo" disabled>开始竹筹任务</button>
+          <button class="btn danger" id="btnBambooStop" disabled>停止</button>
+        </div>
       </div>
-      <button type="button" class="btn ghost icon-only close-settings" title="关闭">
-        <svg class="ic"><use href="#i-close"/></svg>
-      </button>
+      <p>请先进入「闲趣百市」并关闭弹窗。小游戏会消耗次数，按 ESC 可停止。</p>
+    </div>
+    <div class="m-card">
+      <div class="card-head"><h3>节节糕升</h3><button class="switch" data-bamboo="bamboo_cake" role="switch" aria-label="节节糕升" aria-checked="false" disabled></button></div>
+      <p>普通模式达到 300 分后加速结算。</p>
+    </div>
+    <div class="m-card">
+      <div class="card-head"><h3>主公爱消除</h3><button class="switch" data-bamboo="bamboo_match3" role="switch" aria-label="主公爱消除" aria-checked="false" disabled></button></div>
+      <p>返回第 1 关，优先消除蓝色棋子。</p>
+    </div>
+    <div class="m-card overview">
+      <div class="card-head"><h3>自动领取每日奖励</h3><button class="switch" data-bamboo="bamboo_claim_reward" role="switch" aria-label="自动领取每日奖励" aria-checked="false" disabled></button></div>
+      <p>领取可用奖励，与钓鱼银币兑换独立。</p>
+    </div>
+    <div class="m-card overview">
+      <div class="card-head"><h3>任务进度</h3><span id="bambooPhase" aria-live="polite">等待配置</span></div>
+      <div id="bambooSteps"></div>
+    </div>
+  </section>
+
+  <section class="m-card hidden" id="view-settings">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">参数设置</h2>
+        <div class="mono-meta" id="configPath"></div>
+      </div>
+      <div class="tools">
+        <button class="btn soft sm" id="btnReset">恢复默认</button>
+        <button class="btn soft sm" id="btnLoad">读取配置</button>
+        <button class="btn soft sm" id="btnOpenDir">打开位置</button>
+        <button class="btn primary sm" id="btnSave">保存配置</button>
+      </div>
     </div>
     <div class="settings-shell">
       <aside class="settings-nav" id="settingsNav"></aside>
       <div class="settings-body" id="settingsForm"></div>
     </div>
-    <div class="modal-foot spread">
-      <div class="tools">
-        <button type="button" class="btn soft sm" id="btnReset">恢复默认</button>
-        <button type="button" class="btn soft sm" id="btnLoad">读取配置</button>
-        <button type="button" class="btn soft sm" id="btnOpenDir">打开位置</button>
-      </div>
-      <div class="tools">
-        <button type="button" class="btn ghost sm close-settings">关闭</button>
-        <button type="button" class="btn primary sm" id="btnSave">保存配置</button>
-      </div>
-    </div>
-  </div>
-</div>
+  </section>
 
-<!-- 弹窗 2：使用说明 -->
-<div class="modal-mask hidden" id="manualModal">
-  <div class="modal modal-md">
-    <div class="modal-head">
-      <div>
-        <div class="modal-title">使用说明</div>
-        <div class="sub" id="manualSub"></div>
-      </div>
-      <button type="button" class="btn ghost icon-only close-manual" title="关闭">
-        <svg class="ic"><use href="#i-close"/></svg>
-      </button>
-    </div>
-    <div class="manual-scroll">
-      <div id="manualBody" class="manual"></div>
-    </div>
-  </div>
-</div>
+  <section class="hidden" id="view-manual">
+    <div class="card-head"><h2 class="card-title">三国杀助手</h2><span class="mono-meta" id="manualSub"></span></div>
+    <div id="manualBody" class="manual"></div>
+  </section>
+</main>
 
 <!-- 确认弹窗 -->
 <div class="modal-mask hidden" id="modal">

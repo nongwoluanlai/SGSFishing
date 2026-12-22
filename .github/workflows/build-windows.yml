@@ -49,7 +49,7 @@ jobs:
         working-directory: windows
         run: python tools/selftest.py
 
-      - name: Package SGSFishing.exe
+      - name: Package SGSHelper.exe
         working-directory: windows
         run: |
           if ("${{ inputs.console }}" -eq "true") {
@@ -60,11 +60,11 @@ jobs:
 
       - name: Verify packaged EXE (--selfcheck)
         working-directory: windows
-        run: .\dist\SGSFishing.exe --selfcheck
+        run: .\dist\SGSHelper.exe --selfcheck
 
-      - name: Upload SGSFishing.exe artifact
+      - name: Upload SGSHelper.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SGSFishing-windows-exe
-          path: windows/dist/SGSFishing.exe
+          name: SGSHelper-windows-exe
+          path: windows/dist/SGSHelper.exe
           retention-days: 30

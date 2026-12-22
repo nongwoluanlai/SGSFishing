@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打包产物自检（不需要模拟器）：SGSFishing.exe --selfcheck
+"""打包产物自检（不需要模拟器）：SGSHelper.exe --selfcheck
 
 验证依赖是否齐全、界面资源是否打进包里、adb 是否可用、scrcpy 控制指令编码是否正确。
 全部通过返回 0，否则返回 1。
@@ -42,7 +42,7 @@ class _FakeParent:
 
 def run() -> int:
     print('=' * 60)
-    print('三国杀钓鱼助手 打包产物自检')
+    print('三国杀助手 打包产物自检')
     print('frozen:', getattr(sys, 'frozen', False), ' python:', sys.version.split()[0])
     print('=' * 60)
     try:
@@ -58,7 +58,7 @@ def run() -> int:
         from scrcpy import core
         from scrcpy.control import ControlSender
         import app, backends, capture, config, control, coordinate, cv_utils, exit, fish, hook, manual, result, runner  # noqa: F401,A001
-        import screen_utils, tension, ui
+        import bamboo_daily, screen_utils, tension, ui
         check('依赖导入', True, f'numpy {numpy.__version__}, cv2 {cv2.__version__}, av {av.__version__}, '
                                 f'adbutils {adbutils.__version__}')
     except Exception as e:  # noqa: BLE001
@@ -70,6 +70,7 @@ def run() -> int:
         names = ('u.png', 'd.png', 'l.png', 'r.png', 'feng.png', 'huo.png', 'lei.png', 'dian.png', 'finish.png',
                  'swing.png', 'again.png', 'result_price.png', 'result_broke.png', 'result_missed.png',
                  'bait_empty.png', 'bait_use.png')
+        names += tuple(bamboo_daily.BAMBOO_TEMPLATES.values())
         missing = [n for n in names if cv_imread(get_path('assets/' + n)) is None]
         check('模板图片资源', not missing, f'{len(names) - len(missing)}/{len(names)} 张可读取')
     except Exception as e:  # noqa: BLE001

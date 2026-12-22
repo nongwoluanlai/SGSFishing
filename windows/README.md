@@ -1,7 +1,6 @@
-# 三国杀钓鱼助手（SGSFishing）
+# 三国杀助手（SGSHelper）
 
-三国杀移动版「阿超钓鱼」的自动钓鱼脚本：adb + scrcpy 采集画面，OpenCV 识别状态，按预测张力点击收线。
-最初由旧版 4.6.1 可执行文件逆向还原，之后重写了张力测量与控制；当前 V1.2.0 把界面换成了 Web 技术的桌面窗口。
+三国杀移动版 Windows 模拟器自动化桌面助手：支持多后端采集画面，OpenCV 识别状态，采用多模块左侧导航桌面界面（V2.0.0），内置「阿超钓鱼」与「竹筹每日任务（节节糕升 + 主公爱消除）」模块。
 
 - 运行环境：Windows 10/11 + Python 3.10；窗口依赖 WebView2 运行时（Win10/11 一般自带，没有时退回用浏览器打开）
 - 模拟器：分辨率 **800x450（16:9）**，推荐 MuMu 模拟器
@@ -45,13 +44,14 @@
 ## 目录结构
 
 ```
-Fishing/
+windows/
 ├── app.py              入口：创建桌面窗口（pywebview），也支持 --browser / --serve / --selfcheck / --uitest
 ├── ui.py               应用核心 + 本地 HTTP 接口（界面通过 http://127.0.0.1:<随机端口>/?t=<令牌> 访问）
 ├── config.py           配置默认值、参数元数据（界面表单的唯一数据源）、读写
 ├── manual.py           使用说明内容
 ├── web/                界面静态页面：index.html / app.css / app.js（无框架、无构建步骤）
-├── runner.py           流程：开始 → 抛竿 → 提竿 → 遛鱼 → 结算，循环；上报当前阶段
+├── runner.py           钓鱼流程：开始 → 抛竿 → 提竿 → 遛鱼 → 结算，循环；上报当前阶段
+├── bamboo_daily.py     竹筹每日任务：节节糕升 + 主公爱消除 + 每日领奖
 ├── tension.py          张力控制器 + 自动调参
 ├── hook.py             提竿时机量条识别
 ├── result.py           结算框 / 鱼饵弹窗识别
@@ -69,31 +69,31 @@ Fishing/
 ├── requirements.txt / requirements-build.txt
 ├── tools/selftest.py   无需模拟器的自检（tools/samples/ 为实机录制的画面）
 ├── tools/make_icon.py  生成 assets/app.ico
-└── dist/SGSFishing.exe 打包产物
+└── dist/SGSHelper.exe  打包产物
 ```
 
 ## 从源码运行
 
 ```bat
-cd Fishing
+cd windows
 py -3.10 -m venv .venv
 .venv\Scripts\python.exe -m pip install -i https://pypi.org/simple -r requirements-build.txt
 .venv\Scripts\python.exe app.py
 ```
 
 `app.py --browser` 用默认浏览器打开同一个界面；`app.py --serve` 只启动本地服务并打印地址（调试界面用）。
-每次运行的日志同时写到 `%LOCALAPPDATA%\SGSFishing\app.log`。
+每次运行的日志同时写到 `%LOCALAPPDATA%\SGSHelper\app.log`。
 
 ## 打包（pyarmor 混淆 + PyInstaller）
 
 ```bat
-cd Fishing
-build.bat                 :: 混淆 + 打包 → dist\SGSFishing.exe（无控制台窗口）
+cd windows
+build.bat                 :: 混淆 + 打包 → dist\SGSHelper.exe（无控制台窗口）
 build.bat --console       :: 带控制台窗口，调试用
 build.bat --no-obfuscate  :: 只打包不混淆
 ```
 
-流程：`pyarmor gen` 把 16 个业务模块混淆到 `build/stage`（运行时包名固定为 `pyarmor_runtime`），再由 PyInstaller
+流程：`pyarmor gen` 把 18 个业务模块混淆到 `build/stage`（运行时包名固定为 `pyarmor_runtime`），再由 PyInstaller
 打成单文件。混淆后所有 `import` 都在密文里，PyInstaller 的静态分析看不到，所以 `build.py` 会自动扫描业务源码里的第三方导入，
 连同业务模块、内置 scrcpy 包一起显式加入（少了任何一个，表现都是"能启动但运行时缺模块"——OpenCV 就是这么漏过一次）。
 
@@ -103,17 +103,22 @@ pyarmor 用的是试用版许可，限制是不能混淆超大脚本、不能加
 验证打包产物：
 
 ```bat
-dist\SGSFishing.exe --selfcheck   :: 检查依赖、界面资源、adb、scrcpy、配置接口，全部通过返回 0
-dist\SGSFishing.exe --uitest      :: 打开窗口，在页面里检查渲染和接口后自动退出
+dist\SGSHelper.exe --selfcheck    :: 检查依赖、界面资源、adb、scrcpy、配置接口，全部通过返回 0
+dist\SGSHelper.exe --uitest       :: 打开窗口，在页面里检查渲染和接口后自动退出
 ```
 
 ## 使用方法
 
-1. 模拟器分辨率设为 **800x450**，打开三国杀进入钓鱼界面，停在「阿超钓鱼」面板、「抛竿」场景或上一次的结算框都可以。
-2. 启动脚本，填写 adb 端口（默认 7555；MuMu 12 的默认是 16384，雷电 5555）。先点「测试连接」确认能看到画面。
+### 阿超钓鱼
+1. 模拟器分辨率设为 **16:9**（推荐 800×450 / 1920×1080 / 2560×1440），打开三国杀进入钓鱼界面，停在「阿超钓鱼」面板、「抛竿」场景或上一次的结算框都可以。
+2. 启动脚本，在顶栏点「扫描」选择 MuMu / 雷电模拟器（或手填 adb 端口，默认 7555；MuMu 12 一般 16384，雷电 5555）。先点「测试连接」确认能看到画面。
 3. 点「开始钓鱼」。运行中按 **ESC** 或「停止」。
-4. 连续两竿没有鱼上钩，或弹出"鱼饵数量不足"时结束。鱼饵不足时游戏会停在鱼饵列表，
-   自己选一种再启动脚本即可；也可以在高级参数里打开「鱼饵用完自动切换」。
+4. 连续两竿没有鱼上钩，或弹出"鱼饵数量不足"时结束。默认已开启「鱼饵用完自动切换」，如需手动选饵可在设置中关闭。
+
+### 竹筹每日任务
+1. 进入游戏 **「闲趣百市」** 主界面并关闭弹窗。
+2. 在左侧导航切换到「竹筹每日任务」，按需勾选 **节节糕升**、**主公爱消除** 与 **自动领取每日奖励**。
+3. 点「开始竹筹任务」，脚本将依次完成选中的小游戏并返回「闲趣百市」统一打开「领奖」弹窗（自动上滑跨屏领完所有可领奖励）。若遇次数不足等未知弹窗将立即安全停手，绝不误触购买；运行中随时按 **ESC** 或「停止」。
 
 配置文件：`%USERPROFILE%\Documents\multi_fishing_config.yaml`（与旧版路径相同，旧版配置可直接读取，
 不认识的字段会被忽略）。设置环境变量 `FISHING_CONFIG` 可指定其它路径。
@@ -131,10 +136,13 @@ dist\SGSFishing.exe --uitest      :: 打开窗口，在页面里检查渲染和�
 | 两竿间隔 | 2 | 两竿之间的等待 |
 | 斩杀检测置信度 | 0.65 | 斩杀界面按钮模板匹配阈值 |
 | 检测帧率 | 30 | 采集帧率 |
+| 执行节节糕升 | 开 | 竹筹每日任务：进入普通模式达 300 分后加速结算 |
+| 执行主公爱消除 | 开 | 竹筹每日任务：翻回第 1 关稳定通关 1 局 |
+| 自动领取每日竹筹奖励 | 开 | 竹筹每日任务：自动领取弹窗内全部可领奖励（与钓鱼银币兑换独立） |
 | 自动兑换竹筹 | 关 | 钓完鱼饵自动兑换竹筹（会花银币） |
-| 鱼饵用完自动切换 | 关 | 自动改用鱼饵列表里的第一种 |
+| 鱼饵用完自动切换 | 开 | 自动改用鱼饵列表里的第一种 |
 | 调试窗口 | 关 | 弹出 OpenCV 实时画面并标出张力识别区域与竖针 |
-| 启动时自动加载配置 | 关 | 启动时自动读取保存的配置 |
+| 启动时自动加载配置 | 开 | 启动时自动读取保存的配置 |
 | 高级参数 | — | 清除缓存、各识别区域与点击位置（仅适配 16:9 的 800x450） |
 
 ## 工作流程

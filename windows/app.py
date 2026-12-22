@@ -15,12 +15,12 @@ import tempfile
 import threading
 import webbrowser
 
-APP_NAME = '三国杀钓鱼助手'
+APP_NAME = '三国杀助手'
 
 
 def _log_path():
     base = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
-    folder = os.path.join(base, 'SGSFishing')
+    folder = os.path.join(base, 'SGSHelper')
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, 'app.log')
     try:
@@ -86,7 +86,7 @@ def run(argv):
         app.close()
         return 0
 
-    window = webview.create_window(f'{APP_NAME} V{APP_VERSION} ({APP_DATE})', app.url, width=1160, height=820,
+    window = webview.create_window(f'{APP_NAME} V{APP_VERSION} ({APP_DATE})', app.url, width=1200, height=820,
                                    min_size=(920, 640), background_color='#f5f5f7', text_select=True)
     force_close = threading.Event()
 
@@ -115,8 +115,8 @@ def run(argv):
         time.sleep(3)
         try:
             result['dom'] = window.evaluate_js(
-                "document.getElementById('statusText').textContent + '|' + document.querySelectorAll('.field').length"
-                " + '|' + document.querySelectorAll('.manual .card').length + '|' + document.querySelectorAll('.step').length")
+                "document.getElementById('statusText').textContent + '|' + document.querySelectorAll('#settingsForm .field').length"
+                " + '|' + document.querySelectorAll('#manualBody.manual .card').length + '|' + document.querySelectorAll('#stepper .step').length")
             window.evaluate_js("fetch('/api/state',{headers:{'X-Token':new URLSearchParams(location.search).get('t')}})"
                                ".then(r=>r.json()).then(s=>{window.__st=JSON.stringify(s)}); 1")
             import time as _t

@@ -21,6 +21,7 @@ import cv2
 
 import config
 from backends import discover_emulators
+from bamboo_daily import BambooDailyRunner, TASKS
 from capture import Capture
 from cv_utils import get_path
 from exit import EscMonitor
@@ -38,6 +39,8 @@ STATIC_FILES = {
 
 
 FINISH_MESSAGES = {
+    'bamboo_done': ('finished', '竹筹每日任务已完成'),
+    'bamboo_partial': ('finished', '竹筹每日任务已结束（部分未完成，详见日志）'),
     'no_bait': ('finished', '鱼饵不足：请在游戏弹出的鱼饵列表里选好鱼饵后再开始'),
     'no_fish': ('finished', '钓鱼已完成（连续两竿没有鱼上钩）'),
     'no_fish_converted': ('finished', '钓鱼已完成，竹筹已兑换'),
@@ -80,12 +83,40 @@ class _Tee(io.TextIOBase):
                 pass
 
 
+class FrameBuffer:
+    """竹筹只缓存最新一帧，不启动钓鱼识别线程。"""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.image = None
+        self.image_lock = threading.RLock()
+        self.frame_version = 0
+        self.frame_time = 0.0
+
+    def update_frame(self, frame):
+        if frame is None or not frame.size:
+            return
+        with self.image_lock:
+            if self.image is None:
+                self.settings['region'] = frame.shape[1], frame.shape[0]
+            self.image = frame
+            self.frame_version += 1
+            self.frame_time = time.perf_counter()
+
+    def snapshot_frame(self):
+        with self.image_lock:
+            return self.image.copy() if self.image is not None else None, self.frame_version, self.frame_time
+
+    def stop(self):
+        pass
+
+
 class Session(threading.Thread):
-    """一次连接：kind='preview' 只采集画面；kind='fishing' 跑完整钓鱼流程"""
+    """一次连接：kind='preview' 只采集画面，其余会话执行对应任务"""
 
     def __init__(self, app, settings, kind):
         super().__init__(daemon=True)
-        self.app, self.settings, self.kind = app, settings, kind
+        self.app, self.settings, self.kind = app, copy.deepcopy(settings), kind
         self.stop_event = threading.Event()
         self.ready = threading.Event()
         self.runner = None
@@ -110,11 +141,10 @@ class Session(threading.Thread):
     def run(self):
         app, settings = self.app, self.settings
         try:
-            if self.kind == 'fishing':
+            if self.kind in ('fishing', 'bamboo_daily'):
                 self.esc_monitor = EscMonitor(settings, on_trigger=self._on_esc)
                 self.esc_monitor.start()
-            app.set_status('connecting', '正在连接模拟器…' if self.kind == 'fishing' else '正在连接模拟器（仅预览）…')
-            fish = Fish(settings)
+            fish = FrameBuffer(settings) if self.kind == 'bamboo_daily' else Fish(settings)
             self.fish = fish
             if self.stop_event.is_set():
                 self.reason = 'preview_stopped' if self.kind == 'preview' else 'stopped'
@@ -132,14 +162,21 @@ class Session(threading.Thread):
                 raise RuntimeError('已连接但没有收到画面，请确认模拟器分辨率为 800x450')
             with app.lock:
                 app.fish, app.cap = fish, cap
-            self.ready.set()
+                if app.status != 'stopping':
+                    if self.kind == 'preview':
+                        app.set_status('preview', '实时预览中（只采集画面，不会点击游戏）')
+                    else:
+                        app.set_status('running', '')
             if self.kind == 'preview':
-                app.set_status('preview', '实时预览中（只采集画面，不会点击游戏）')
+                self.ready.set()
                 self.stop_event.wait()
                 self.reason = 'preview_stopped'
             else:
-                app.set_status('running', '')
-                self.runner = FishingRunner(settings, cap.get_client(), fish, log=app.log, on_cast_end=self._on_cast_end)
+                if self.kind == 'bamboo_daily':
+                    self.runner = BambooDailyRunner(settings, cap.get_client(), fish, log=app.log)
+                else:
+                    self.runner = FishingRunner(settings, cap.get_client(), fish, log=app.log, on_cast_end=self._on_cast_end)
+                self.ready.set()
                 if self.stop_event.is_set():
                     self.runner.stop()
                 self.reason = self.runner.run()
@@ -171,15 +208,20 @@ class Session(threading.Thread):
                 self.cap.quit()
         except Exception as e:  # noqa: BLE001
             self.app.log(f'断开模拟器时出错：{e}', 'err')
-        with self.app.lock:
-            self.app.fish = self.app.cap = None
         reason = self.reason
         if reason == 'error' and self.stop_event.is_set():
             reason = 'stopped'                 # 用户主动停止时，连接失败不算出错
         status, message = FINISH_MESSAGES.get(reason, ('finished', ''))
         if reason == 'error':
             message = self.error
-        self.app.set_status(status, message)
+        with self.app.lock:
+            if self.app.session is not self:
+                return
+            if self.kind == 'bamboo_daily' and self.runner:
+                self.app.last_bamboo = self.runner.snapshot()
+            self.app.fish = self.app.cap = None
+            self.app._preview_cache = (0.0, None)
+            self.app.set_status(status, message)
         self.app.log(f'—— 本轮结束（{self.reason}）——', 'sys')
 
 
@@ -192,6 +234,7 @@ class FishingApp:
         self.settings = config.default_settings()
         self.counters = {'casts': 0, 'caught': 0, 'broke': 0, 'missed': 0}
         self.session = None
+        self.last_bamboo = None
         self.fish = None
         self.cap = None
         self.server = None
@@ -199,6 +242,7 @@ class FishingApp:
         self.closed = threading.Event()
         self.on_quit = None
         self._log_seq = 0
+        self._stop_seq = 0
         self._logs = collections.deque(maxlen=2000)
         self._preview_cache = (0.0, None)
         self._fps = (time.perf_counter(), 0, 0.0)
@@ -243,47 +287,68 @@ class FishingApp:
                 self.counters['broke'] += 1
             elif outcome == 'missed':
                 self.counters['missed'] += 1
-        adaptive = stats.get('adaptive')
-        if adaptive:
-            self.settings['adaptive'] = dict(adaptive)
-            if os.path.exists(config.config_path()) or self.settings.get('load_save'):
-                try:
-                    config.write(self.settings)
-                except Exception as e:  # noqa: BLE001
-                    self.log(f'保存配置时出错：{e}', 'err')
+            adaptive = stats.get('adaptive')
+            if adaptive:
+                self.settings['adaptive'] = dict(adaptive)
+                if os.path.exists(config.config_path()) or self.settings.get('load_save'):
+                    try:
+                        config.write(self.settings)
+                    except Exception as e:  # noqa: BLE001
+                        self.log(f'保存配置时出错：{e}', 'err')
 
     # ---------- 会话 ----------
-    def _ensure_idle(self):
-        s = self.session
-        if s is not None and s.is_alive():
-            raise RuntimeError('上一轮还在结束中，请稍等几秒再试')
-
     def start(self, settings, kind):
-        self._ensure_idle()
-        settings = config.sanitize(settings)
-        if 'adaptive' not in settings and isinstance(self.settings.get('adaptive'), dict):
-            settings['adaptive'] = dict(self.settings['adaptive'])
         with self.lock:
-            self.settings = settings
+            stop_seq = self._stop_seq
+            preview = self.session if self.status == 'preview' else None
+        if preview:
+            self.stop('preview', preview)
+            preview.join(6)
+        with self.lock:
+            if self._stop_seq != stop_seq:
+                raise RuntimeError('已取消启动')
+            if preview and preview.is_alive():
+                raise RuntimeError('预览尚未退出，请稍后重试')
+            if (self.status in ('connecting', 'running', 'stopping', 'preview')
+                    or self.session and self.session.is_alive()):
+                raise RuntimeError('正在运行中，请先停止')
+            if kind == 'bamboo_daily':
+                merged = self._merged_settings(settings)
+                if not any(merged['bamboo_'+k] for k, _ in TASKS):
+                    raise ValueError('请至少开启一项竹筹任务或领奖')
+                session_settings = config.sanitize({
+                    k: v for k, v in merged.items()
+                    if k in ('port', 'capture_mode') or k.startswith('bamboo_') or k in (settings or {})
+                })
+            else:
+                merged = config.sanitize(settings)
+                if 'adaptive' not in merged and isinstance(self.settings.get('adaptive'), dict):
+                    merged['adaptive'] = dict(self.settings['adaptive'])
+                session_settings = merged
+            self.settings = merged
             if kind == 'fishing':
                 self.counters = {'casts': 0, 'caught': 0, 'broke': 0, 'missed': 0}
-        self.session = Session(self, settings, kind)
-        self.log('开始钓鱼' if kind == 'fishing' else '测试连接（仅预览）')
-        self.session.start()
-        return True
+            elif kind == 'bamboo_daily':
+                self.last_bamboo = None
+            self._fps = (time.perf_counter(), 0, 0.0)
+            self._preview_cache = (0.0, None)
+            session = self.session = Session(self, session_settings, kind)
+            self.set_status('connecting', '正在连接模拟器（仅预览）…' if kind == 'preview' else '正在连接模拟器…')
+            self.log({'preview': '测试连接（仅预览）', 'fishing': '开始钓鱼', 'bamboo_daily': '开始竹筹每日任务'}[kind])
+            session.start()
+            return session
 
     def test_connection(self, settings, timeout=25.0):
-        self.start(settings, 'preview')
-        ok = self.session.ready.wait(timeout)
-        if not ok:
-            self.stop('preview')
+        session = self.start(settings, 'preview')
+        if not session.ready.wait(timeout):
+            self.stop('preview', session)
             return {'ok': False, 'error': '连接超时'}
-        if self.session.stop_event.is_set():
+        if session.stop_event.is_set():
             return {'ok': False, 'error': '已取消连接', 'cancelled': True}
-        if self.session.error:
-            return {'ok': False, 'error': self.session.error}
-        region = self.settings.get('region') or (None, None)
-        dev_res = (self.cap.device_resolution if self.cap is not None and self.cap.device_resolution else region)
+        if session.error:
+            return {'ok': False, 'error': session.error}
+        region = session.settings.get('region') or (None, None)
+        dev_res = session.cap.device_resolution or region
         if dev_res and region and tuple(dev_res) != tuple(region):
             self.log(f'连接成功，模拟器 {dev_res[0]}x{dev_res[1]}（识别画面 {region[0]}x{region[1]}）')
         else:
@@ -294,13 +359,17 @@ class FishingApp:
         items = discover_emulators()
         return {'ok': True, 'emulators': items}
 
-    def stop(self, kind=None):
-        s = self.session
-        if s is not None and s.is_alive():
-            if kind is None or s.kind == kind:
-                s.request_stop()
-                if self.status in ('connecting', 'running', 'preview'):
-                    self.set_status('stopping', '正在停止…')
+    def stop(self, kind=None, expected=None):
+        with self.lock:
+            if expected is None:
+                self._stop_seq += 1
+            s = self.session
+            if (s and s.is_alive() and (expected is None or expected is s)
+                    and (kind is None or s.kind == kind) and self.status in ('connecting', 'running', 'preview')):
+                self.set_status('stopping', '正在停止…')
+            else:
+                return True
+        s.request_stop()
         return True
 
     def shutdown(self, wait_timeout=0.0):
@@ -322,14 +391,20 @@ class FishingApp:
     # ---------- 状态 ----------
     def state(self):
         with self.lock:
+            fish, session = self.fish, self.session
+            region = session.settings.get('region') if session and session.is_alive() else None
             st = {
+                'bamboo': self.last_bamboo,
+                'app_name': APP_NAME,
+                'active_task': (session.kind if session is not None and session.is_alive()
+                                and session.kind != 'preview' else None),
                 'status': self.status, 'message': self.message, 'version': APP_VERSION,
-                'port': self.settings.get('port'), 'connected': self.fish is not None and self.settings.get('region') is not None,
+                'port': self.settings.get('port'), 'connected': self.fish is not None and region is not None,
                 'backend': self.cap.backend_label if self.cap is not None else '',
                 'perf_mode': bool(self.settings.get('perf_mode', False)),
-                'region': list(self.settings.get('region') or (0, 0)),
+                'region': list(region or (0, 0)),
                 'device_region': list((self.cap.device_resolution if self.cap is not None and self.cap.device_resolution else None)
-                                      or self.settings.get('region') or (0, 0)),
+                                      or region or (0, 0)),
                 'preview': self.fish is not None,
                 'tension': None, 'burst': None, 'pred': None, 'clicks': 0, 'fps': 0.0,
                 'fishing': False, 'kill': False, 'pointer': None, 'marker': None,
@@ -337,8 +412,10 @@ class FishingApp:
                 'calibrated': False, 'model': {}, 'phase': ['idle', '未开始'], 'casts': 0,
             }
             st.update(self.counters)
-            fish, session = self.fish, self.session
-        if session is not None and session.runner is not None:
+        if st['active_task'] == 'bamboo_daily' and session.runner:
+            st['bamboo'] = session.runner.snapshot()
+            st['phase'] = st['bamboo']['phase']
+        if session and session.kind == 'fishing' and session.runner:
             runner = session.runner
             ctl = runner.ctl
             st['phase'] = list(runner.phase)
@@ -358,7 +435,7 @@ class FishingApp:
                 st['ceiling'] = round(min(max(nominal, AdaptiveCeiling.FLOOR), 0.95), 3)
             st['model'] = {k: adaptive.get(k) for k in ('g', 'd', 'L')} if adaptive else {}
             st['calibrated'] = bool(adaptive and 'L' in adaptive)
-        if fish is not None and self.settings.get('region'):
+        if isinstance(fish, Fish) and region:
             snap = fish.snapshot()
             st['fishing'] = bool(snap['start_fish'])
             # 只有遛鱼中（左上角有沙漏）时才有张力条，其它画面不显示读数
@@ -367,6 +444,7 @@ class FishingApp:
             st['kill'] = bool(snap['start_kill'])
             st['pointer'] = None if snap['hook_pointer'] is None else round(float(snap['hook_pointer']), 1)
             st['marker'] = None if snap['marker'] is None else round(float(snap['marker']), 3)
+        if fish is not None:
             t, v, fps = self._fps
             version = fish.frame_version
             if v > version:                       # 换了新的会话：重新统计
@@ -387,15 +465,17 @@ class FishingApp:
         cached = self._preview_cache[1]
         if cached is not None and now - self._preview_cache[0] < 0.08:
             return cached
-        fish = self.fish
-        if fish is None or fish.image is None or not self.settings.get('region'):
+        with self.lock:
+            fish, session = self.fish, self.session
+        region = session.settings.get('region') if session else None
+        if not region or fish is None or fish.image is None:
             return None
         with fish.image_lock:
             vis = fish.image.copy()
-        snap = fish.snapshot()
-        w, h = self.settings['region']
+        snap = fish.snapshot() if hasattr(fish, 'snapshot') else None
+        w, h = region
         try:
-            if fish.force_tl is not None:
+            if snap and fish.force_tl is not None:
                 for tl, br, color in ((fish.force_tl, fish.force_br, (45, 212, 191)),
                                       (fish.cy_tl, fish.cy_br, (245, 158, 11)),
                                       (fish.kill_tl, fish.kill_br, (248, 113, 113))):
@@ -404,7 +484,7 @@ class FishingApp:
                     mx = int(fish.force_tl[0] + snap['marker'] * (fish.force_br[0] - fish.force_tl[0]))
                     cv2.line(vis, (mx, fish.force_tl[1] - 4), (mx, fish.force_br[1] + 4), (56, 189, 248), 2)
                 for key, color in (('click', (45, 212, 191)), ('fish', (168, 85, 247))):
-                    p = (round(w * self.settings[key][0]), round(h * self.settings[key][1]))
+                    p = (round(w * session.settings[key][0]), round(h * session.settings[key][1]))
                     cv2.drawMarker(vis, p, color, cv2.MARKER_CROSS, 14, 2)
                 if snap['hook_zones']:
                     gx0, gx1 = snap['hook_x'] if snap['hook_x'] else (int(w * 0.31), int(w * 0.35))
@@ -417,7 +497,9 @@ class FishingApp:
                         cv2.line(vis, (max(0, gx0 - 6), py), (min(w - 1, gx1 + 6), py), (248, 113, 113), 2)
                 if fish.swing_coord is not None:
                     cv2.rectangle(vis, tuple(fish.swing_coord[0]), tuple(fish.swing_coord[1]), (251, 191, 36), 1)
-            if snap['start_fish']:
+            if snap is None:
+                info = session.runner.phase[0] if session.runner else 'connecting'
+            elif snap['start_fish']:
                 info = f"tension {snap['force']:.2f}   burst {snap['cy_progress']:.2f}"
             elif snap['hook_pointer'] is not None:
                 info = 'hook gauge'
@@ -429,7 +511,9 @@ class FishingApp:
             data = buf.tobytes() if ok else None
         except Exception:  # noqa: BLE001
             data = None
-        self._preview_cache = (now, data)
+        with self.lock:
+            if fish is self.fish:
+                self._preview_cache = (now, data)
         return data
 
     # ---------- 设置 ----------
@@ -437,11 +521,20 @@ class FishingApp:
         return {'settings': copy.deepcopy(self.settings), 'meta': config.field_meta(),
                 'path': config.config_path(), 'exists': os.path.exists(config.config_path())}
 
-    def update_settings(self, settings):
+    def _merged_settings(self, settings):
         merged = dict(self.settings)
-        merged.update(config.sanitize(settings))
-        self.settings = config.sanitize(merged)
-        return self.settings_payload()
+        merged.update(settings or {})
+        if 'adaptive' in self.settings:
+            updates = (settings or {}).get('adaptive')
+            merged['adaptive'] = dict(self.settings['adaptive'])
+            if isinstance(updates, dict):
+                merged['adaptive'].update(updates)
+        return config.sanitize(merged)
+
+    def update_settings(self, settings):
+        with self.lock:
+            self.settings = self._merged_settings(settings)
+            return self.settings_payload()
 
     def load_settings_file(self):
         data, err = config.read()
@@ -454,9 +547,10 @@ class FishingApp:
         return {'ok': True, 'settings': copy.deepcopy(data)}
 
     def save_settings_file(self, settings, silent=False):
-        self.settings = config.sanitize(dict(self.settings, **(settings or {})))
         try:
-            path = config.write(self.settings)
+            with self.lock:
+                self.settings = self._merged_settings(settings)
+                path = config.write(self.settings)
         except Exception as e:  # noqa: BLE001
             return {'ok': False, 'error': str(e)}
         if not silent:
@@ -479,7 +573,7 @@ class FishingApp:
     def export_diag(self):
         """导出诊断包（当前原始帧 + 最近提竿量条帧 + 环境与日志），方便排查不同模拟器/画质问题"""
         base = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
-        folder = os.path.join(base, 'SGSFishing', 'diag_' + time.strftime('%Y%m%d_%H%M%S'))
+        folder = os.path.join(base, 'SGSHelper', 'diag_' + time.strftime('%Y%m%d_%H%M%S'))
         os.makedirs(folder, exist_ok=True)
         saved_frames = 0
         fish = self.fish
@@ -489,18 +583,22 @@ class FishingApp:
             if cur is not None:
                 cv2.imencode('.png', cur)[1].tofile(os.path.join(folder, 'current_frame.png'))
                 saved_frames += 1
-            for i, (_, frm) in enumerate(list(fish._recent_hook_frames), 1):
+            for i, (_, frm) in enumerate(list(getattr(fish, '_recent_hook_frames', ())), 1):
                 cv2.imencode('.png', frm)[1].tofile(os.path.join(folder, f'hook_frame_{i}.png'))
                 saved_frames += 1
+        with self.lock:
+            region = self.session.settings.get('region') if self.session else None
+            logs = list(self._logs)
+            cap = self.cap
         info = {
             'version': APP_VERSION,
             'time': time.strftime('%Y-%m-%d %H:%M:%S'),
             'status': self.status,
-            'backend': self.cap.backend_label if self.cap is not None else '',
-            'region': list(self.settings.get('region') or (0, 0)),
+            'backend': cap.backend_label if cap else '',
+            'region': list(region or (0, 0)),
             'fps': round(float(self._fps[2]), 1),
             'settings': copy.deepcopy(self.settings),
-            'recent_logs': [f'[{t}] {m}' for _, t, m, _ in list(self._logs)[-80:]],
+            'recent_logs': [f'[{t}] {m}' for _, t, m, _ in logs[-80:]],
         }
         with open(os.path.join(folder, 'diag_info.json'), 'w', encoding='utf-8') as f:
             json.dump(info, f, ensure_ascii=False, indent=2)
@@ -517,7 +615,7 @@ class FishingApp:
         app = self
 
         class Handler(BaseHTTPRequestHandler):
-            server_version = 'SGSFishing'
+            server_version = 'SGSHelper'
 
             def log_message(self, *args):
                 pass
@@ -609,26 +707,27 @@ class FishingApp:
                     self._send(500, {'ok': False, 'error': str(e)})
 
             def _route_post(self, path, body):
-                if path == '/api/start':
-                    if app.status in ('connecting', 'running', 'stopping'):
-                        self._send(409, {'ok': False, 'error': '正在运行中，请先停止'})
+                if path in ('/api/start', '/api/test'):
+                    settings = body.get('settings') or {}
+                    try:
+                        if path == '/api/test':
+                            self._send(200, app.test_connection(settings))
+                            return
+                        task = body.get('task', 'fishing')
+                        if task not in ('fishing', 'bamboo_daily'):
+                            self._send(400, {'ok': False, 'error': f'未知任务：{task}'})
+                            return
+                        app.start(settings, task)
+                    except ValueError as exc:
+                        self._send(400, {'ok': False, 'error': str(exc)})
                         return
-                    if app.status == 'preview' and app.session is not None:
-                        app.stop('preview')
-                        app.session.join(6)
-                    app.start(body.get('settings') or {}, 'fishing')
+                    except RuntimeError as exc:
+                        self._send(409, {'ok': False, 'error': str(exc)})
+                        return
                     self._send(200, {'ok': True})
                 elif path == '/api/stop':
                     app.stop()
                     self._send(200, {'ok': True})
-                elif path == '/api/test':
-                    if app.status in ('connecting', 'running', 'stopping'):
-                        self._send(409, {'ok': False, 'error': '正在运行中，请先停止'})
-                        return
-                    if app.status == 'preview' and app.session is not None:
-                        app.stop('preview')
-                        app.session.join(6)
-                    self._send(200, app.test_connection(body.get('settings') or {}))
                 elif path == '/api/settings':
                     self._send(200, app.update_settings(body.get('settings') or {}))
                 elif path == '/api/settings/save':
@@ -678,3 +777,6 @@ class FishingApp:
             except Exception:  # noqa: BLE001
                 pass
             self._log_file = None
+
+
+SGSHelperApp = FishingApp

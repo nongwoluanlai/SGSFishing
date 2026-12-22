@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打包脚本：pyarmor 混淆 → PyInstaller 单文件 dist/SGSFishing.exe
+"""打包脚本：pyarmor 混淆 → PyInstaller 单文件 dist/SGSHelper.exe
 
 用法（在 Fishing 目录下）:
     .venv\\Scripts\\python.exe build.py                  # 混淆 + 打包（无控制台窗口）
@@ -22,9 +22,9 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-APP_NAME = 'SGSFishing'
+APP_NAME = 'SGSHelper'
 RUNTIME_PKG = 'pyarmor_runtime'          # 固定的运行时包名（pyarmor --prefix）
-MODULES = ['app', 'backends', 'config', 'capture', 'control', 'coordinate', 'cv_utils', 'exit', 'fish', 'hook', 'manual',
+MODULES = ['app', 'backends', 'bamboo_daily', 'config', 'capture', 'control', 'coordinate', 'cv_utils', 'exit', 'fish', 'hook', 'manual',
            'result', 'runner', 'screen_utils', 'selfcheck', 'tension', 'ui']
 # 需要整包收集的第三方依赖（带二进制 / 数据文件 / 需要专门的 hook）
 COLLECT_ALL = ['adbutils', 'av', 'webview', 'oclock', 'cv2', 'numpy', 'yaml']

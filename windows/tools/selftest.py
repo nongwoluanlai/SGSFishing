@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -94,7 +95,7 @@ def make_fish():
 
 # ---------------------------------------------------------------- 导入 / 资源
 def test_imports():
-    import app, capture, config, control, coordinate, cv_utils, exit, fish, hook, manual, result, runner, screen_utils, tension, ui  # noqa: F401,A001
+    import app, bamboo_daily, capture, config, control, coordinate, cv_utils, exit, fish, hook, manual, result, runner, screen_utils, tension, ui  # noqa: F401,A001
     import webview
     import scrcpy
     check('导入全部业务模块', True)
@@ -505,6 +506,9 @@ def test_config():
     data, err = config.read(path)
     check('配置：文件不存在时返回空', data is None and err is None)
     dirty['adaptive'] = {'ceiling': 0.66, 'g': 0.02, 'd': 0.1, 'L': 0.24, 'L_mean': 0.2}
+    keys = ('bamboo_cake', 'bamboo_match3', 'bamboo_claim_reward')
+    check('竹筹：旧配置补齐默认值', all(dirty[k] is True for k in keys))
+    dirty.update(dict.fromkeys(keys, False))
     config.write(dirty, path)
     with open(path, 'r', encoding='utf-8') as f:
         raw = yaml.safe_load(f)
@@ -512,6 +516,8 @@ def test_config():
           and raw['adaptive'] == dirty['adaptive'] and 'ip' in raw)
     check('配置：不写入运行期字段', not {'region', 'swing_p', 'key', 'machine_id', 'kp'} & set(raw))
     loaded, err = config.read(path)
+    check('竹筹：关闭状态与自适应参数读回', loaded and all(loaded[k] is False for k in keys)
+          and loaded['adaptive'] == dirty['adaptive'])
     check('配置：读回与写入一致', err is None and loaded == config.sanitize(dirty), str(err))
     with open(path, 'w', encoding='utf-8') as f:
         f.write('port: [1, 2]\nnot a dict')
@@ -549,7 +555,14 @@ def test_ui_api():
     try:
         code, body, _ = _http('GET', '/api/state', token)
         st = json.loads(body)
-        check('接口：初始状态', code == 200 and st['status'] == 'idle' and st['preview'] is False
+        initial_code = code
+        check('接口：应用名称与空闲任务', st['app_name'] == ui.APP_NAME and st['active_task'] is None)
+        disabled = dict(bamboo_cake=False, bamboo_match3=False, bamboo_claim_reward=False)
+        for task, error in [('bamboo_daily', '请至少开启一项竹筹任务或领奖'), ('other', '未知任务：other')]:
+            code, data, _ = _http('POST', '/api/start', token, {'task': task, 'settings': disabled})
+            check(f'接口：拒绝 {task} 且不创建会话', code == 400 and app.session is None
+                  and json.loads(data) == {'ok': False, 'error': error})
+        check('接口：初始状态', initial_code == 200 and st['status'] == 'idle' and st['preview'] is False
               and st['ceiling'] == 0.84 and st['phase'] == ['idle', '未开始'] and st['casts'] == 0, body[:120])
         code, body, _ = _http('GET', '/api/settings', token)
         payload = json.loads(body)
@@ -585,8 +598,8 @@ def test_ui_api():
         check('接口：恢复默认', json.loads(body)['settings'] == config.default_settings())
         code, body, _ = _http('GET', '/api/manual', token)
         m = json.loads(body)
-        check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] and m.get('date') == '2026-11-29')
-        check('接口：程序标题为三国杀钓鱼助手', ui.APP_NAME == '三国杀钓鱼助手')
+        check('接口：使用说明内容与版本日期', code == 200 and len(m['sections']) >= 4 and m['version'] == '2.0.0' and m.get('date') == '2026-12-22')
+        check('接口：程序标题为三国杀助手', ui.APP_NAME == '三国杀助手')
         code, body, _ = _http('GET', '/api/emulators', token)
         emu_res = json.loads(body)
         check('接口：扫描模拟器接口返回列表', code == 200 and emu_res.get('ok') is True and isinstance(emu_res.get('emulators'), list))
@@ -613,9 +626,40 @@ def test_ui_api():
         check('接口：令牌错误被拒绝', code == 403)
         code, body, _ = _http('GET', '/../requirements.txt', token)
         check('接口：路径穿越被拒绝', code == 404)
+        client = FakeClient((800, 450))
+        chunks = client.parent.control_socket.chunks
+        with (patch.object(ui, 'Capture') as capture, patch.object(ui, 'EscMonitor'),
+              patch.object(ui.subprocess, 'Popen'), patch.dict(os.environ, LOCALAPPDATA=os.path.dirname(config.config_path()))):
+            cap = capture.return_value
+            cap.device_resolution, cap.backend_label = (800, 450), 'mock'
+            cap.get_client.return_value = client
+            cap.bind_callback.side_effect = lambda cb: cb(sample('bamboo/hub.jpg'))
+            code, _, _ = _http('POST', '/api/start', token, {'task': 'bamboo_daily'})
+            session = app.session
+            check('竹筹会话启动', code == 200 and session.ready.wait(5) and not session.error, str(session.error))
+            deadline = time.monotonic()+2
+            while not chunks and time.monotonic() < deadline:
+                time.sleep(.01)
+            _http('POST', '/api/settings/save', token, {'settings': {'bamboo_cake': False}})
+            st = json.loads(_http('GET', '/api/state', token)[1])
+            check('竹筹会话配置隔离及状态', st['active_task'] == 'bamboo_daily' and st['connected']
+                  and st['region'] == [800, 450] and session.settings['bamboo_cake'] and st['bamboo']['steps'])
+            check('竹筹预览', _http('GET', '/api/preview.jpg', token)[0] == 200)
+            check('竹筹诊断包', json.loads(_http('POST', '/api/diag', token, {})[1])['frames'] == 1)
+            for path in ('/api/start', '/api/test'):
+                check('竹筹互斥 '+path, _http('POST', path, token, {})[0] == 409 and app.session is session)
+            _http('POST', '/api/stop', token, {})
+            sent = len(chunks)
+            session.fish.update_frame(sample('bamboo/cake_mode.jpg'))
+            session.join(3)
+            st = json.loads(_http('GET', '/api/state', token)[1])
+            check('竹筹停止无新增点击且保留进度', sent > 0 and sent == len(chunks) and not session.is_alive()
+                  and not st['connected'] and st['active_task'] is None and st['bamboo']['phase'][1] == '已停止')
         # 端口 1 上没有任何设备：只验证"连接失败"这条路径，绝不会连到真实模拟器
+        app.settings['conversion'] = True
         code, body, _ = _http('POST', '/api/start', token, {'settings': {'port': 1}})
         check('接口：启动进入连接流程', code == 200 and app.settings['port'] == 1)
+        check('接口：仅传端口启动钓鱼不继承自动兑换', app.session.settings['conversion'] is False)
         code, body, _ = _http('POST', '/api/start', token, {'settings': {'port': 1}})
         check('接口：连接期间重复启动被拒绝', code == 409)
         app.stop()
@@ -624,7 +668,7 @@ def test_ui_api():
               and not app.session.is_alive(), f'{app.status} {app.message}')
         code, body, _ = _http('GET', '/api/state', token)
         st = json.loads(body)
-        check('接口：会话结束后不再有画面', st['preview'] is False and st['connected'] is False)
+        check('接口：会话结束后不再有画面', st['preview'] is False and st['connected'] is False and st['active_task'] is None)
     finally:
         app.shutdown()
         app.close()
@@ -635,6 +679,91 @@ def test_ui_api():
                 subprocess.run([adb_path(), 'kill-server'], capture_output=True, timeout=20)
         except Exception:  # noqa: BLE001
             pass
+
+
+def test_bamboo_daily():
+    import config
+    from scrcpy import const
+    from bamboo_daily import BAMBOO_TEMPLATES, BambooVision, BambooDailyRunner
+    from cv_utils import cv_imread, get_path
+    check('竹筹模板', len(BAMBOO_TEMPLATES) == 25 and all(
+        cv_imread(get_path('assets/'+n)) is not None for n in BAMBOO_TEMPLATES.values()))
+    v = BambooVision(800, 450)
+    frames = {name: sample('bamboo/'+name+'.jpg') for name in (
+        'hub', 'cake_mode', 'cake_rules', 'cake_play_0', 'cake_play_190', 'cake_play_bad', 'cake_play_bomb',
+        'cake_over', 'match3_page1', 'match3_page3', 'match3_board', 'match3_victory', 'reward_cake', 'reward_match3',
+        'reward_hub_claimed')}
+    for name, key in [('hub', 'entry_cake'), ('hub', 'entry_match3'), ('cake_mode', 'cake_normal_mode'),
+                      ('cake_rules', 'cake_continue'), ('match3_page1', 'match3_level1'), ('match3_page3', 'match3_prev')]:
+        check('竹筹入口 '+key, v.match(frames[name], key)[1] is not None)
+    check('闲趣百市与结算', v.is_hub(frames['hub']) and v.is_cake_over(frames['cake_over']))
+    for name, red in [('hub', False), ('cake_over', True)]:
+        f = frames[name]
+        btn = v.find_reward_button(f)
+        check('领奖红点 '+name, btn and v.has_reward_red_dot(f, btn) == red)
+    for suffix, score, kind in [('0', 0, 'good'), ('190', 190, 'good'), ('bad', 220, 'bad'), ('bomb', 475, 'bomb')]:
+        f = frames['cake_play_'+suffix]
+        got = v.read_cake_score(f), v.detect_cake_hook(f)[0]
+        check('蛋糕 '+suffix, v.is_cake_playing(f) and got == (score, kind), str(got))
+    check('空台与塔顶', v.detect_cake_tower_x(frames['cake_play_0'])[0] == .5
+          and abs(v.detect_cake_tower_x(frames['cake_play_190'])[0]-.4625) < .03)
+    for name, count in [('reward_cake', 1), ('reward_match3', 2)]:
+        f = frames[name]
+        check('领奖弹窗 '+name, v.is_reward_popup(f) and not v.is_match3_select(f)
+              and len(v.find_all(f, 'btn_claim')) == count)
+    f = frames['reward_hub_claimed']
+    check('已领取卡片不误报', v.is_reward_popup(f) and v.find_all(f, 'btn_claim') == [])
+    check('选关与胜利', v.is_match3_select(frames['match3_page1']) and v.is_match3_select(frames['match3_page3'])
+          and v.is_match3_victory(frames['match3_victory']))
+    board = v.read_match3_board(frames['match3_board'])
+    expected = [[None if ch == '.' else ch for ch in row] for row in
+                ('.BGYYB.', 'BOBYGOB', 'BYOBBYG', 'RRYGGOR', 'YBBYRYB', 'BGOGORB', '.BRBYB.')]
+    check('45 格稳定棋盘', board == expected and not v.has_match3_lines(board), str(board))
+    move = v.find_best_match3_move(board) if board else None
+    check('优先下方蓝色三消', move == ((5, 0), (5, 1)), str(move))
+
+    # 用实机图模拟领取后按钮消失；逐帧回放，脚本耗尽即暴露意外读帧。
+    for count, name in [(1, 'reward_cake'), (2, 'reward_match3')]:
+        f = frames[name].copy()
+        for i, (x, y) in enumerate(v.find_all(f, 'btn_claim')):
+            h, w = v.templates['btn_claim'].shape[:2]
+            f[y-h:y+h, x-w:x+w] = 0
+            frames[name+str(i+1)] = f.copy()
+
+    class Replay:
+        def __init__(self, names):
+            self.frames = iter(enumerate(names.split(), 1))
+
+        def snapshot_frame(self):
+            version, name = next(self.frames)
+            return frames[name], version, time.perf_counter()
+
+    settings = dict(config.default_settings(), region=(800, 450))
+    source = Replay('hub cake_mode cake_rules cake_play_190 cake_play_bomb cake_play_bomb cake_over '
+                    'hub match3_page3 match3_page1 match3_page1 match3_board match3_board match3_victory '
+                    'match3_page1 hub reward_cake reward_cake1 reward_match3 reward_match31 reward_match32 '
+                    'reward_match32 hub')
+    logs = []
+    client = FakeClient((800, 450))
+    runner = BambooDailyRunner(settings, client, source, logs.append)
+    runner._sleep = lambda seconds: runner._check()
+    check('竹筹完整回放', runner.run() == 'bamboo_done' and all(s['status'] == 'done' for s in runner.steps)
+          and any('300' in msg for msg in logs), str(logs))
+    # drag 有随机角度偏移，仅核对两次上滑的纵向轨迹。
+    move_y = [struct.unpack_from('>BBqii', packet)[-1] for packet in client.parent.control_socket.chunks
+              if packet[0] == const.TYPE_INJECT_TOUCH_EVENT and packet[1] == const.ACTION_MOVE]
+    start_y, distance = round(.72*v.h), round(.32*v.h)
+    expected_y = [start_y-i for i in range(1, distance+1)]
+    check('统一领奖上滑翻页并再次上滑确认到底', move_y == expected_y*2)
+
+    client = FakeClient((800, 450))
+    source = Replay('hub match3_page1 match3_board match3_board')
+    runner = BambooDailyRunner(dict(settings, bamboo_cake=False), client, source)
+    def interrupt(seconds):
+        if seconds == .10:
+            runner.stop()
+    runner._sleep = interrupt
+    check('交换中断后无第二次点击', runner.run() == 'stopped' and len(client.parent.control_socket.chunks) == 6)
 
 
 def main():
@@ -653,6 +782,7 @@ def main():
     test_tension_controller()
     test_adaptive_ceiling()
     test_config()
+    test_bamboo_daily()
     test_ui_api()
     print('=' * 60)
     if FAILURES:
@@ -662,7 +792,7 @@ def main():
     return 0
 
 
-APP_NAME_FOR_LOG = '三国杀钓鱼助手'
+APP_NAME_FOR_LOG = '三国杀助手'
 PORT = 0
 
 if __name__ == '__main__':

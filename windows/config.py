@@ -15,6 +15,7 @@ GROUPS = [
     ('tension', '张力控制'),
     ('timing', '节奏'),
     ('vision', '识别'),
+    ('bamboo', '竹筹每日'),
     ('misc', '其它'),
     ('advanced', '高级参数'),
 ]
@@ -42,6 +43,9 @@ FIELDS = [
     ('timing', 'cap_fps', '检测帧率 (fps)', 30, 10, 120, 1, '默认 30；MuMu 原生/窗口直采开销极低，老旧电脑 scrcpy 可降到 15~20'),
     ('vision', 'detect_conf', '斩杀检测置信度', 0.65, 0.0, 1.0, 0.05,
      '斩杀界面方向按钮的模板匹配阈值，按错按钮可以 0.05 为步进调高'),
+    ('bamboo', 'bamboo_cake', '执行节节糕升', True, None, None, None, '自动进入节节糕升普通模式，达到 300 分后快速结算'),
+    ('bamboo', 'bamboo_match3', '执行主公爱消除', True, None, None, None, '自动翻回第 1 关并稳定通关 1 局'),
+    ('bamboo', 'bamboo_claim_reward', '自动领取每日竹筹奖励', True, None, None, None, '自动打开领奖弹窗并领取全部可领奖励（与钓鱼银币兑换完全独立）'),
     ('misc', 'conversion', '自动兑换竹筹', False, None, None, None,
      '钓完鱼饵自动兑换竹筹；自己兑换过的账号不要开，会花银币'),
     ('misc', 'auto_switch_bait', '鱼饵用完自动切换', True, None, None, None,

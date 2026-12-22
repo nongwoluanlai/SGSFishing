@@ -1,4 +1,4 @@
-/* 三国杀钓鱼助手 —— 极简浅色前端逻辑（无框架，自动持久化配置） */
+/* 三国杀助手 —— 极简浅色多模块前端逻辑（无框架，自动持久化配置） */
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -9,11 +9,16 @@
     if (body !== undefined) {
       init.method = 'POST';
       init.headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
+      // 自适应参数由服务端更新，避免回传页面加载时的旧值。
+      init.body = JSON.stringify(body, (key, value) => key === 'adaptive' ? undefined : value);
     }
     const r = await fetch(path, init);
     const text = await r.text();
-    if (!r.ok) throw new Error(text || (r.status + ' ' + r.statusText));
+    if (!r.ok) {
+      let message = text;
+      try { message = JSON.parse(text).error || text; } catch (_) {}
+      throw new Error(message || (r.status + ' ' + r.statusText));
+    }
     try { return JSON.parse(text); } catch (e) { return text; }
   }
 
@@ -44,9 +49,15 @@
   // ---------- 状态 ----------
   const S = {
     meta: null, settings: null, savedSettings: null, saved: '', dirty: false, locked: false,
-    activeGroup: 'connect', emulators: [], last: null, logs: [], nextLog: 0,
+    activeView: 'fishing', activeGroup: 'connect', emulators: [], last: null, logs: [], nextLog: 0,
     phaseSince: Date.now(), lastPhase: '', clicks: 0, clickT: performance.now(), rate: 0,
     previewFolded: false, timers: {},
+  };
+  const VIEW_TITLES = {
+    fishing: '阿超钓鱼',
+    bamboo: '竹筹每日任务',
+    settings: '参数设置',
+    manual: '使用说明',
   };
   const PHASES = [['prepare', '准备'], ['cast', '抛竿'], ['wait_bite', '咬钩'], ['hook', '提竿'], ['fight', '遛鱼'], ['result', '结算']];
   const STATUS = {
@@ -101,6 +112,38 @@
     if (stick) box.scrollTop = box.scrollHeight;
   }
 
+  const bambooSwitches = [...document.querySelectorAll('[data-bamboo]')];
+  let starting = false;
+  function syncBamboo() {
+    const st = S.last;
+    const active = st?.active_task === 'bamboo_daily';
+    const enabled = bambooSwitches.some(b => S.settings?.[b.dataset.bamboo]);
+    for (const b of bambooSwitches) {
+      const on = !!S.settings?.[b.dataset.bamboo];
+      b.disabled = !S.settings || S.locked || starting;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', String(on));
+    }
+    $('btnBamboo').disabled = !enabled || S.locked || starting;
+    $('btnBambooStop').disabled = !active || st.status === 'stopping';
+    $('bambooRunningDot').classList.toggle('hidden', !active);
+    const snapshot = st?.bamboo;
+    $('bambooPhase').textContent = !S.settings ? '等待配置' :
+      st?.active_task === 'fishing' ? '钓鱼运行中，请先停止钓鱼' :
+      active ? snapshot?.phase[1] || st.message : !enabled ? '请至少开启一项任务或领奖' :
+      snapshot ? '上轮 · ' + snapshot.phase[1] : '未开始';
+    const labels = {pending: '待执行', running: '进行中', done: '完成', skipped: '跳过', failed: '未完成'};
+    const steps = snapshot?.steps || bambooSwitches.map(b => ({
+      label: b.getAttribute('aria-label'), status: S.settings?.[b.dataset.bamboo] ? 'pending' : 'skipped'
+    }));
+    $('bambooSteps').replaceChildren(...steps.map(step => {
+      const el = document.createElement('span');
+      el.className = step.status;
+      el.textContent = step.label + ' · ' + labels[step.status] + (step.detail ? ' · ' + step.detail : '');
+      return el;
+    }));
+  }
+
   function render(st) {
     const [txt, cls] = STATUS[st.status] || [st.status, ''];
     $('statusPill').className = 'status-pill ' + cls;
@@ -109,13 +152,18 @@
 
     const busy = ['connecting', 'running', 'stopping'].includes(st.status);
     S.locked = busy;
+    syncBamboo();
     $('btnStart').classList.toggle('hidden', busy);
     $('btnStop').classList.toggle('hidden', !(busy || st.status === 'preview'));
     const stopLabel = st.status === 'preview' ? '停止预览' : '停止';
     if ($('btnStopText').textContent !== stopLabel) $('btnStopText').textContent = stopLabel;
     $('btnTest').disabled = busy || st.status === 'preview';
+    const conn = $('connection');
+    if (conn) conn.disabled = busy;
     $('quickPanel').classList.toggle('locked', busy);
     $('settingsForm').classList.toggle('locked', busy);
+    const runDot = $('runningDot');
+    if (runDot) runDot.classList.toggle('hidden', !(st.active_task === 'fishing' && busy));
 
     // 连接信息（显示模拟器真实分辨率，缩放信息放 tooltip）
     const devReg = (st.device_region && st.device_region[0]) ? st.device_region : st.region;
@@ -144,7 +192,7 @@
     $('previewEmpty').classList.toggle('hidden', hasPreview);
     $('previewImg').classList.toggle('hidden', !hasPreview);
     $('previewEmpty').children[1].textContent = perfPaused
-      ? '省电模式：钓鱼期间已暂停画面预览以降低 CPU 占用'
+      ? '省电模式：任务期间已暂停画面预览以降低 CPU 占用'
       : '点击「测试连接」或「开始钓鱼」后显示模拟器画面';
 
     const tags = [];
@@ -195,18 +243,19 @@
     calib.className = 'calib-txt ' + (st.calibrated ? 'ok' : 'warn');
 
     // 六步流程
-    const phaseKey = Array.isArray(st.phase) ? st.phase[0] : (st.phase && st.phase.key) || 'idle';
+    const bamboo = st.active_task === 'bamboo_daily';
+    const fishing = !bamboo && st.status === 'running';
+    const phaseKey = fishing ? st.phase[0] : 'idle';
     const key = phaseKey === 'kill' ? 'result' : phaseKey;
     if (phaseKey !== S.lastPhase) { S.lastPhase = phaseKey; S.phaseSince = Date.now(); }
     const idx = PHASES.findIndex(([k]) => k === key);
     $('stepper').innerHTML = PHASES.map(([k, label], i) => {
-      const stateCls = st.status === 'running' ? (i === idx ? 'active' : i < idx ? 'done' : '') : '';
+      const stateCls = fishing ? (i === idx ? 'active' : i < idx ? 'done' : '') : '';
       return (i > 0 ? '<span class="step-sep">·</span>' : '') + `<span class="step ${stateCls}">${label}</span>`;
     }).join('');
-    const phaseText = Array.isArray(st.phase) ? st.phase[1] : (st.phase && st.phase.text) || '';
-    $('phaseTitle').textContent = st.status === 'running' ? (phaseKey === 'kill' ? '斩杀中' : phaseText) : txt;
-    const secs = st.status === 'running' ? Math.floor((Date.now() - S.phaseSince) / 1000) : 0;
-    $('phaseTime').textContent = st.status === 'running' ? `${secs}s` : '';
+    $('phaseTitle').textContent = fishing ? (phaseKey === 'kill' ? '斩杀中' : st.phase[1]) : (bamboo ? '未开始' : txt);
+    const secs = fishing ? Math.floor((Date.now() - S.phaseSince) / 1000) : 0;
+    $('phaseTime').textContent = fishing ? `${secs}s` : '';
   }
 
   async function refreshPreview() {
@@ -217,6 +266,7 @@
 
   // ---------- 首页快捷控件与自动持久化 ----------
   function syncQuickControls() {
+    syncBamboo();
     if (!S.settings) return;
     const ceil = Number(S.settings.progress_tracking ?? 0.85);
     $('quickCeiling').value = ceil;
@@ -400,6 +450,7 @@
 
   function setVal(key, v) {
     S.settings[key] = v;
+    if (key.startsWith('bamboo_')) autoSaveSettings();
     document.querySelectorAll(`.field[data-key="${key}"]`).forEach(syncField);
     syncQuickControls();
     updateDirty();
@@ -461,23 +512,30 @@
   }
 
   // ---------- 操作 ----------
-  async function doStart() {
+  async function doStart(task = 'fishing') {
+    if (starting || !S.settings || S.locked) return;
+    starting = true;
+    syncBamboo();
     try {
       const settings = JSON.parse(JSON.stringify(S.settings));
-      if (settings.conversion) {
+      if (task === 'fishing' && settings.conversion) {
         const ok = await ask('确认自动兑换竹筹', '兑换完竹筹的账号请勿开启自动兑换，会错误花掉银币。\n确定要开启自动兑换竹筹吗？', '开启并开始');
         if (!ok) return;
       }
+      clearTimeout(_autoSaveTimer);
       $('btnStart').disabled = true;
       await call('/api/settings/save', { settings, silent: true }).catch(() => {});
       S.saved = JSON.stringify(settings); S.savedSettings = JSON.parse(JSON.stringify(settings)); updateDirty();
-      const r = await call('/api/start', { settings });
+      const r = await call('/api/start', { task, settings });
       if (!r.ok) throw new Error(r.error || '启动失败');
       S.rate = 0; S.clicks = 0;
-      toast('已开始钓鱼', 'ok');
+      toast(task === 'fishing' ? '已开始钓鱼' : '已开始竹筹任务', 'ok');
+      await pollState();
     } catch (e) {
       toast('无法开始：' + e.message, 'bad', 6000);
     } finally {
+      starting = false;
+      syncBamboo();
       $('btnStart').disabled = false;
     }
   }
@@ -492,6 +550,7 @@
   }
 
   async function doTest() {
+    clearTimeout(_autoSaveTimer);
     try {
       $('btnTest').disabled = true;
       const settings = JSON.parse(JSON.stringify(S.settings));
@@ -524,7 +583,6 @@
       S.saved = JSON.stringify(S.settings);
       S.savedSettings = JSON.parse(JSON.stringify(S.settings));
       updateDirty();
-      $('settingsModal').classList.add('hidden');
       toast('配置已保存，下次打开将自动记住', 'ok');
     } catch (e) { toast('保存失败：' + e.message, 'bad'); }
   }
@@ -532,6 +590,7 @@
   async function doLoad() {
     try {
       $('btnLoad').disabled = true;
+      clearTimeout(_autoSaveTimer);
       const r = await call('/api/settings/load', {});
       if (!r.ok) throw new Error(r.error || '读取失败');
       S.settings = r.settings;
@@ -545,6 +604,7 @@
 
   async function doReset() {
     if (!(await ask('恢复默认参数', '把所有参数恢复为默认值（可再点保存配置写入文件）。', '恢复默认'))) return;
+    clearTimeout(_autoSaveTimer);
     const r = await call('/api/settings/defaults', {});
     S.settings = r.settings;
     renderSettings();
@@ -563,17 +623,32 @@
     try { await call('/api/quit', {}); } catch (e) { /* 服务已关闭 */ }
   }
 
+  // ---------- 视图切换 ----------
+  function switchView(view) {
+    if (!VIEW_TITLES[view]) return;
+    S.activeView = view;
+    $('viewTitle').textContent = VIEW_TITLES[view];
+    document.querySelectorAll('.sidebar button[data-view]').forEach((b) => {
+      if (b.dataset.view === view) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    Object.keys(VIEW_TITLES).forEach((v) => {
+      const el = $('view-' + v);
+      if (el) el.classList.toggle('hidden', v !== view);
+    });
+  }
+
   // ---------- 初始化 ----------
   async function init() {
-    // 弹窗打开 / 关闭
-    const settingsModal = $('settingsModal');
-    const manualModal = $('manualModal');
-    $('btnOpenSettings').onclick = () => settingsModal.classList.remove('hidden');
-    $('btnOpenManual').onclick = () => manualModal.classList.remove('hidden');
-    document.querySelectorAll('.close-settings').forEach((b) => b.onclick = () => settingsModal.classList.add('hidden'));
-    document.querySelectorAll('.close-manual').forEach((b) => b.onclick = () => manualModal.classList.add('hidden'));
-    settingsModal.onclick = (e) => { if (e.target === settingsModal) settingsModal.classList.add('hidden'); };
-    manualModal.onclick = (e) => { if (e.target === manualModal) manualModal.classList.add('hidden'); };
+    // 左侧导航切换
+    document.querySelectorAll('.sidebar button[data-view]').forEach((b) => {
+      b.onclick = () => switchView(b.dataset.view);
+    });
+    for (const b of bambooSwitches) {
+      b.onclick = () => setVal(b.dataset.bamboo, !S.settings[b.dataset.bamboo]);
+    }
+    $('btnBamboo').onclick = () => doStart('bamboo_daily');
+    $('btnBambooStop').onclick = doStop;
 
     // 首页快捷配置事件（改动后自动保存）
     $('emuSelect').onchange = () => {
@@ -611,7 +686,7 @@
     };
 
     // 按钮绑定
-    $('btnStart').onclick = doStart;
+    $('btnStart').onclick = () => doStart();
     $('btnStop').onclick = doStop;
     $('btnTest').onclick = doTest;
     $('btnSave').onclick = doSave;

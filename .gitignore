@@ -12,11 +12,7 @@ dist/
 multi_fishing_config.yaml
 gate.json
 
-# Android / AutoJS6
-android-autojs6/build/
-*.apk
-*.keystore
-*.jks
+# Diagnostic images
 trace_*.jpg
 kill_qte_*.jpg
 diag_*.jpg
@@ -26,3 +22,7 @@ diag_*.jpg
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local AI agent instructions & scratch
+AGENTS.md
+.agents/
